@@ -157,6 +157,9 @@
         <button type="button" class="nav-item" data-view="risks">
           <svg class="ico"><use href="#i-shield"></use></svg><span>Riski</span>
         </button>
+        <button type="button" class="nav-item" data-view="api-monitor">
+          <svg class="ico"><use href="#i-sync"></use></svg><span>API dati</span>
+        </button>
         <button type="button" class="nav-item" data-view="settings">
           <svg class="ico"><use href="#i-settings"></use></svg><span>Iestatījumi</span>
         </button>
@@ -259,6 +262,15 @@
           <div class="card-head"><h2>Nesen slēgtie</h2></div>
           <div id="recentClosed" class="table-wrap"></div>
         </article>
+      </section>
+
+      <section class="view" data-view="api-monitor">
+        <div class="page-head">
+          <h1>LIVE API monitorings</h1>
+          <p>Neatkarīgs no neironiem · WS kavējums · REST · M1 · pārrāvumi · CSV vēsture</p>
+        </div>
+        <div id="apiMonitorOverall" class="api-mon-overall" aria-live="polite"></div>
+        <div id="apiMonitorBoard" class="api-mon-board" aria-label="LIVE API kvalitāte"></div>
       </section>
 
       <section class="view" data-view="risks">

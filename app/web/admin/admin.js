@@ -47,6 +47,71 @@ function esc(s){
 }
 function icon(name){return `<svg class="ico" aria-hidden="true"><use href="#i-${esc(name)}"></use></svg>`}
 
+function qlClass(s){
+  const v=String(s||'unknown').toLowerCase();
+  return (v==='green'||v==='yellow'||v==='red')?v:'unknown';
+}
+function qlPill(status,label){
+  const st=qlClass(status);
+  return `<span class="ql-pill ${st}" title="${esc(label||st)}">${esc(label||st.toUpperCase())}</span>`;
+}
+function msAgg(agg){
+  if(!agg||agg.n==null||agg.n===0)return '—';
+  const a=agg.avg!=null?Math.round(agg.avg):'—';
+  const mn=agg.min!=null?Math.round(agg.min):'—';
+  const mx=agg.max!=null?Math.round(agg.max):'—';
+  return `${a} ms · min ${mn} · max ${mx}`;
+}
+function renderApiMonitorCard(m){
+  const st=m.status||{};
+  const name=esc(m.display_name||m.username||('#'+(m.client_id??'?')));
+  const epic=esc(m.epic||'—');
+  const csv=m.robot_running
+    ?`<a class="text-link" href="/api/admin/clients/${esc(m.client_id)}/live-api-monitor.csv">CSV ↓</a>`
+    :'<span class="muted">CSV —</span>';
+  const gaps=(m.gaps_recent!=null)?m.gaps_recent:'—';
+  const corr=(m.corrections_recent!=null)?m.corrections_recent:'—';
+  const qps=(m.quotes_per_sec==null)?'—':num(m.quotes_per_sec,2)+'/s';
+  return `<article class="api-mon-card">
+    <div class="card-head">
+      <div>
+        <h2>#${esc(m.client_id)} ${name}</h2>
+        <div class="muted">${epic} · ${m.ws_connected?'WS on':'WS off'}${m.ws_error?(' · '+esc(m.ws_error)):''}</div>
+      </div>
+      ${qlPill(m.overall,(m.overall||'—').toUpperCase())}
+    </div>
+    <div class="api-mon-metrics">
+      <div class="m ${qlClass(st.ws_latency)}"><span>WS kavējums</span><strong>${esc(msAgg(m.ws_latency_ms))}</strong></div>
+      <div class="m ${qlClass(st.rest)}"><span>REST atbilde</span><strong>${esc(msAgg(m.rest_ms))}</strong></div>
+      <div class="m ${qlClass(st.quotes_per_sec)}"><span>Kotācijas / s</span><strong>${esc(qps)}</strong></div>
+      <div class="m ${qlClass(st.m1_publish)}"><span>M1 publicēšana</span><strong>${esc(msAgg(m.m1_publish_ms))}</strong></div>
+      <div class="m ${qlClass(st.gaps)}"><span>Pārrāvumi / izlaistas</span><strong>${esc(gaps)}</strong></div>
+      <div class="m ${qlClass(st.corrections)}"><span>OHLC korekcijas</span><strong>${esc(corr)}</strong></div>
+    </div>
+    <div class="api-mon-foot">
+      ${csv}
+      <span class="muted">UTC ${esc((m.updated_utc||'').replace('T',' ').replace('Z','').slice(0,19)||'—')}</span>
+      ${m.last_m1_bar_at?`<span class="muted">pēdējā M1 ${esc(String(m.last_m1_bar_at).slice(0,19))}</span>`:''}
+    </div>
+  </article>`;
+}
+async function loadApiMonitor(){
+  const board=$('apiMonitorBoard');
+  const overall=$('apiMonitorOverall');
+  if(!board||!overall)return;
+  try{
+    const data=await api('/api/admin/live-api-monitor');
+    const clients=data.clients||[];
+    stableHtml(overall,
+      `${qlPill(data.overall,'KOPĀ · '+(data.overall||'—').toUpperCase())}
+       <span class="muted">${esc(clients.length)} klienti · neatkarīgs no neironiem / Shadow / pozīcijām</span>`);
+    stableHtml(board,clients.map(renderApiMonitorCard).join('')||
+      '<p class="muted">Nav klientu.</p>');
+  }catch(err){
+    stableHtml(overall,`${qlPill('red','KĻŪDA')} <span class="muted">${esc(err.message)}</span>`);
+  }
+}
+
 function sourceLabel(src){
   if(src==='broker'||src==='upl_estimate')return 'peļņa';
   if(src==='open_upl')return 'live UPL';
@@ -740,6 +805,14 @@ function renderCard(c){
           `n=${fl.n} · false ${(fl.false_signal_rate==null?'—':Math.round(fl.false_signal_rate*100)+'%')} · E ${fl.expectancy==null?'—':fl.expectancy}`
         )}</strong></div>${tip?`<div><span>Forward tip</span><strong>${esc(tip)}</strong></div>`:''}`;
       })()}
+      ${(()=>{
+        const m=a.live_api_monitor;
+        if(!m||!m.ok)return '';
+        const ws=m.ws_latency_ms&&m.ws_latency_ms.avg!=null?Math.round(m.ws_latency_ms.avg)+'ms':'—';
+        const qps=m.quotes_per_sec==null?'—':num(m.quotes_per_sec,1)+'/s';
+        return `<div><span>API kvalitāte</span><strong class="ql-inline">${qlPill(m.overall,(m.overall||'').toUpperCase())}
+          <span>WS ${esc(ws)} · ${esc(qps)}</span></strong></div>`;
+      })()}
     </div>
     <div class="muted" style="padding:8px 14px;font-size:12px">${esc(e.neural_adapt_reason||e.last_reason||'')}${
       (a.entry_block_reason||a.error||c.last_start_error||a.last_start_error)
@@ -884,6 +957,11 @@ function cardContentKey(c){
     a.entry_block_reason||a.error||c.last_start_error||'',
     (a.protection&&a.protection.status)||'',
     JSON.stringify(c.scores||{}),
+    (a.live_api_monitor&&a.live_api_monitor.overall)||'',
+    (a.live_api_monitor&&a.live_api_monitor.quotes_per_sec)!=null
+      ?Number(a.live_api_monitor.quotes_per_sec).toFixed(1):'',
+    (a.live_api_monitor&&a.live_api_monitor.ws_latency_ms&&a.live_api_monitor.ws_latency_ms.avg)!=null
+      ?Math.round(a.live_api_monitor.ws_latency_ms.avg):'',
   ].join('§');
 }
 
@@ -936,6 +1014,8 @@ async function loadOverview(){
     renderRiskBoard(data.clients);
     renderRecentClosed(data.clients);
     drawPerfChart(data.clients);
+    // LIVE API board refreshes with the same poll — independent metrics only.
+    loadApiMonitor().catch(()=>{});
 
     const room=$('controlRoom');
     const clients=data.clients||[];

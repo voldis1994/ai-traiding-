@@ -1,7 +1,11 @@
 """Capital.com LIVE REST broker adapter, modelled on https://open-api.capital.com/.
 Never automatically retry non-idempotent requests. Credentials stay in RAM.
+
+Optional ``monitor`` (LiveApiMonitor) records REST latency only — never blocks
+orders or neural paths; failures in monitoring are swallowed.
 """
 import asyncio
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import quote
@@ -48,11 +52,24 @@ class CapitalBroker:
         self.client=client or httpx.AsyncClient(base_url=self.base, timeout=15.0, follow_redirects=False)
         self.cst=None;self.security=None
         self._relogin=asyncio.Lock()
+        self.monitor=None  # optional LiveApiMonitor
+
+    def _note_rest(self, method, path, duration_ms, status=None):
+        mon=getattr(self,'monitor',None)
+        if mon is None:
+            return
+        try:
+            mon.note_rest(method=method,path=path,duration_ms=duration_ms,status=status)
+        except Exception:
+            return
 
     async def connect(self):
         # Non-encrypted password is sent over HTTPS per broker session API.
+        t0=time.perf_counter()
         response=await self.client.post('/api/v1/session',headers={'X-CAP-API-KEY':self.api_key},
             json={'identifier':self.identifier,'password':self.password,'encryptedPassword':False})
+        self._note_rest('POST','/api/v1/session',(time.perf_counter()-t0)*1000.0,
+                        status=response.status_code)
         response.raise_for_status()
         self.cst=response.headers.get('CST');self.security=response.headers.get('X-SECURITY-TOKEN')
         if not self.cst or not self.security:raise RuntimeError('Broker session tokens missing')
@@ -63,12 +80,15 @@ class CapitalBroker:
         return {'CST':self.cst,'X-SECURITY-TOKEN':self.security,'X-CAP-API-KEY':self.api_key}
 
     async def _request(self,method,path,*,params=None,json=None):
+        t0=time.perf_counter()
         response=await self.client.request(method,path,headers=self.headers(),params=params,json=json)
         # Relogin only for reads. Retrying an order on network error is not safe.
         if response.status_code==401 and method=='GET':
             async with self._relogin:
                 await self.connect()
+            t0=time.perf_counter()
             response=await self.client.request(method,path,headers=self.headers(),params=params,json=json)
+        self._note_rest(method,path,(time.perf_counter()-t0)*1000.0,status=response.status_code)
         response.raise_for_status()
         return response.json()
 

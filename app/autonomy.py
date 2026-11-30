@@ -470,6 +470,16 @@ class AutoEvolution:
             online_need=int(sp_get(self.store,'min_online_labeled',64))
         except Exception:
             online_need=64
+        # prep_eval_holdout* only when permission_reason is chronological_holdout_passed.
+        # operator_override / online_warm_path_validation / cold-start keep
+        # execution_permission even if validation_passed is True.
+        perm_reason=''
+        if isinstance(readiness,dict):
+            perm_reason=str(readiness.get('permission_reason')
+                            or readiness.get('reason') or '')
+        chrono_holdout=(isinstance(readiness,dict)
+                        and readiness.get('ready')
+                        and perm_reason=='chronological_holdout_passed')
         if history is not None and labeled>=online_need:
             edge_floor=max(0.01,min(0.05,float(score_edge) if score_edge is not None else 0.01))
             economic=self.directional_evidence(
@@ -479,8 +489,7 @@ class AutoEvolution:
             if not economic.get('allowed'):
                 # Do NOT permanently stall LIVE OPEN after ~64 M1 labels when
                 # chronological holdout validation already passed.
-                if (isinstance(readiness,dict) and readiness.get('ready')
-                        and readiness.get('validation_passed')):
+                if chrono_holdout:
                     economic={
                         'allowed':True,'source':'prep_eval_holdout_fallback',
                         'online_utility_failed':True,
@@ -489,23 +498,22 @@ class AutoEvolution:
                         'minute_direction_accuracy':readiness.get('minute_direction_accuracy'),
                         'holdout_net_bps_mean':readiness.get('holdout_net_bps_mean'),
                         'validation_passed':True,
-                        'permission_reason':readiness.get('permission_reason'),
+                        'permission_reason':perm_reason,
                         'reason':('Online utility weak; prep/eval readiness stands in '
                                   '(score edge is not calibrated profit probability)'),
                     }
                     base['economic_utility']=economic
                     evidence['economic_utility']=economic
                 elif isinstance(readiness,dict) and readiness.get('ready'):
-                    # Cold-start / operator allow without chronological validation.
+                    # Cold-start / operator / warm-path allow — do not claim holdout.
                     economic={
                         'allowed':True,
                         'source':'execution_permission',
                         'validation_passed':bool(readiness.get('validation_passed')),
-                        'permission_reason':readiness.get('permission_reason')
-                                           or readiness.get('reason'),
+                        'permission_reason':perm_reason,
                         'cold_start_open':bool(readiness.get('cold_start_open')),
                         'reason':('Execution allowed without prep_eval_holdout '
-                                  '(validation not passed)'),
+                                  f'(permission_reason={perm_reason or "n/a"})'),
                     }
                     base['economic_utility']=economic
                     evidence['economic_utility']=economic
@@ -513,8 +521,7 @@ class AutoEvolution:
                     return {**base,'action':'HOLD',
                             'reason':('Argmax '+direction+' but no cost-adjusted economic utility: '
                                       +str(economic.get('reason') or 'utility gate'))}
-        elif (isinstance(readiness,dict) and readiness.get('ready')
-              and readiness.get('validation_passed')):
+        elif chrono_holdout:
             # prep_eval_holdout only after a successful chronological holdout.
             economic={
                 'allowed':True,'source':'prep_eval_holdout',
@@ -522,7 +529,7 @@ class AutoEvolution:
                 'minute_direction_accuracy':readiness.get('minute_direction_accuracy'),
                 'holdout_net_bps_mean':readiness.get('holdout_net_bps_mean'),
                 'validation_passed':True,
-                'permission_reason':readiness.get('permission_reason'),
+                'permission_reason':perm_reason,
                 'reason':'Prep/eval holdout stands in for economic utility; '
                          'score edge is not calibrated profit probability',
             }
@@ -532,12 +539,12 @@ class AutoEvolution:
             economic={
                 'allowed':True,
                 'source':'execution_permission',
-                'validation_passed':False,
-                'permission_reason':readiness.get('permission_reason')
-                                   or readiness.get('reason'),
+                'validation_passed':bool(readiness.get('validation_passed')),
+                'permission_reason':perm_reason,
                 'cold_start_open':bool(readiness.get('cold_start_open')),
-                'reason':('Execution allowed (cold-start/operator); '
-                          'prep_eval_holdout not claimed without validation'),
+                'reason':('Execution allowed '
+                          f'(permission_reason={perm_reason or "n/a"}); '
+                          'prep_eval_holdout not claimed'),
             }
             base['economic_utility']=economic
             evidence['economic_utility']=economic

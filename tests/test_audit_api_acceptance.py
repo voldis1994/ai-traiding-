@@ -32,20 +32,31 @@ def _candles(n=750, *, start=None, trend=0.08, spread=0.15, base=2000.0):
 
 # —— 1. period_x through LIVE + historical paths ————————————————
 
-def test_period_x_live_and_historical_paths_same_scores():
+def test_period_x_via_engine_live_and_historical_paths():
+    """period_x from engine LIVE selection (_decision_candles → MTF) vs historical."""
+    from app import shared_market
     with tempfile.TemporaryDirectory() as d:
         store, brain = new_brain(d)
         brain._activate('GOLD')
         brain._switch_to_market_features()
-        rows = mr._sorted_candles(_candles(750))
-        feats = list(mr._feature_at(rows, spread_fallback=0.15)['features'][:brain.ohlc_dim])
-        px_hist = mr.period_x_at(rows, spread_fallback=0.15, store=store, epic='GOLD')
-        # LIVE path: same analyze → period_evidence (sticky/peer uses same evidence fn).
-        candles = [{k: v for k, v in r.items() if k != '_dt'} for r in rows]
-        analysis = mtf_momentum.analyze(candles, spread=0.15, store=store, epic='GOLD')
+        engine = SingleTradeEngine(store, brain)
+        engine.mandate = {'epic': 'GOLD', 'size': 0.02}
+        engine.market = {'epic': 'GOLD', 'spread': 0.15, 'tick': 0.01, 'mid': 2060.0}
+        shared_market.clear('GOLD')
+        rows = _candles(750, trend=0.08, spread=0.15)
+        for r in rows:
+            store.candle('GOLD', r, source='HISTORICAL')
+        # LIVE path: same helpers the poll loop uses (not hand-built analyze input).
+        analysis = engine._mtf_momentum_analysis()
         px_live = mtf_momentum.period_evidence(analysis)
-        assert px_hist == px_live
+        decision = engine._decision_candles('GOLD')
+        chron = mr._sorted_candles(decision)
+        px_hist = mr.period_x_at(
+            chron, spread_fallback=0.15, store=store, epic='GOLD')
+        assert px_live is not None and px_hist is not None
+        assert px_live == px_hist
         assert any(abs(v) > 1e-9 for v in px_live)
+        feats = list(mr._feature_at(chron, spread_fallback=0.15)['features'][:brain.ohlc_dim])
         brain.core.ensure_period_params()
         brain.core.period_V[:] = 0
         brain.core.period_V[0, :] = 0.7
@@ -56,6 +67,7 @@ def test_period_x_live_and_historical_paths_same_scores():
         b = brain.core.step(feats, 1.0, period_x=px_hist)['scores']
         for k in ('BUY', 'SELL', 'HOLD'):
             assert a[k] == pytest.approx(b[k], abs=1e-12)
+        shared_market.clear('GOLD')
 
 
 def test_period_x_sticky_peer_analysis_still_feeds_evidence():
@@ -75,11 +87,11 @@ def test_period_x_sticky_peer_analysis_still_feeds_evidence():
 
 # —— 2. execution_allowed / validation_passed / permission_reason ———
 
-def test_prep_eval_holdout_source_requires_validation_passed():
+def test_prep_eval_holdout_source_requires_chronological_permission():
     with tempfile.TemporaryDirectory() as d:
         p = AutoEvolution(Store(Path(d) / 'db.sqlite3'), Path(d) / 'pol.py')
         scores = {'BUY': 0.48, 'SELL': 0.30, 'HOLD': 0.22}
-        # Cold-start ready without validation → must NOT claim prep_eval_holdout.
+        # Cold-start → execution_permission (not prep_eval_holdout).
         cold = p.evaluate_neural_entry(scores, history=[], readiness={
             'ready': True, 'execution_allowed': True, 'validation_passed': False,
             'cold_start_open': True,
@@ -87,9 +99,25 @@ def test_prep_eval_holdout_source_requires_validation_passed():
             'reason': 'Cold-start OPEN',
         })
         assert cold['action'] == 'BUY'
-        assert cold['economic_utility']['source'] != 'prep_eval_holdout'
+        assert cold['economic_utility']['source'] == 'execution_permission'
         assert cold['economic_utility']['permission_reason'] == 'cold_start_after_manual_close'
-        # Chronological validation → prep_eval_holdout OK.
+        # Operator override with validation_passed must NOT claim chronological holdout.
+        op = p.evaluate_neural_entry(scores, history=[], readiness={
+            'ready': True, 'execution_allowed': True, 'validation_passed': True,
+            'permission_reason': 'operator_override',
+            'eval_samples': 30, 'minute_direction_accuracy': 0.4,
+            'holdout_net_bps_mean': 0.1,
+        })
+        assert op['economic_utility']['source'] == 'execution_permission'
+        assert op['economic_utility']['permission_reason'] == 'operator_override'
+        # Online warm path validation also must not claim prep_eval_holdout.
+        warm = p.evaluate_neural_entry(scores, history=[], readiness={
+            'ready': True, 'execution_allowed': True, 'validation_passed': True,
+            'permission_reason': 'online_warm_path_validation',
+            'eval_samples': 64, 'minute_direction_accuracy': 0.5,
+        })
+        assert warm['economic_utility']['source'] == 'execution_permission'
+        # Chronological holdout → prep_eval_holdout OK.
         ok = p.evaluate_neural_entry(scores, history=[], readiness={
             'ready': True, 'execution_allowed': True, 'validation_passed': True,
             'permission_reason': 'chronological_holdout_passed',
@@ -114,35 +142,81 @@ def test_operator_and_legacy_ready_permission_fields():
         st2 = brain.trading_readiness()
         assert st2['permission_reason'] == 'operator_override'
         assert st2['validation_passed'] is True
+        # Strategy source must follow permission_reason, not validation_passed alone.
+        p = AutoEvolution(store, Path(d) / 'pol.py')
+        out = p.evaluate_neural_entry(
+            {'BUY': 0.5, 'SELL': 0.3, 'HOLD': 0.2}, history=[], readiness=st2)
+        assert out['economic_utility']['source'] == 'execution_permission'
 
 
 # —— 3. Full core restore including last_z ————————————————
 
 def test_holdout_restores_last_z_and_transition_even_on_error():
+    """Inject a real holdout-cycle fault; LIVE core (incl. last_z) must restore."""
     with tempfile.TemporaryDirectory() as d:
         store, brain = new_brain(d)
         brain._activate('GOLD')
         brain._switch_to_market_features()
-        # Non-zero last_z before holdout.
-        brain.core.last_z = np.linspace(0.1, 0.9, brain.core.d)
-        brain.core.last_transition = {
-            'z': brain.core.last_z.copy(), 'h': brain.core.h.copy(),
-            'c': brain.core.c.copy(), 'dt': 1.0,
-            'neuron_ids': brain.core.neuron_ids.copy(),
-            'period_x': np.ones(PERIOD_N),
-        }
-        before = brain._core_snapshot()
-        assert float(np.linalg.norm(before['arrays']['last_z'])) > 0.1
-        # Mutate as holdout would, then restore.
-        brain.core.step(list(np.zeros(brain.core.d)), 1.0)
-        brain.core.last_z[:] = 0
-        brain._apply_core_snapshot(before)
-        assert np.allclose(brain.core.last_z, before['arrays']['last_z'])
-        assert brain.core.steps == before['steps']
-        assert np.allclose(brain.core.h, before['arrays']['h'])
-        assert np.allclose(brain.core.mu, before['arrays']['mu'])
-        assert brain.core.last_transition is not None
-        assert np.allclose(brain.core.last_transition['period_x'], np.ones(PERIOD_N))
+        # Avoid cold NeuralCore replace so post-train last_z is meaningful.
+        brain.labeled = 10
+        brain.core.steps = 10
+        captured = {}
+        real_snap = brain._core_snapshot
+
+        def _capture_snap():
+            snap = real_snap()
+            captured['post_train'] = {
+                'last_z': snap['arrays']['last_z'].copy(),
+                'h': snap['arrays']['h'].copy(),
+                'c': snap['arrays']['c'].copy(),
+                'mu': snap['arrays']['mu'].copy(),
+                'steps': snap['steps'],
+                'last_transition': (
+                    None if snap.get('last_transition') is None
+                    else {k: (v.copy() if isinstance(v, np.ndarray) else v)
+                          for k, v in snap['last_transition'].items()}),
+            }
+            return snap
+
+        brain._core_snapshot = _capture_snap
+        orig_px = mr.period_x_at
+        hold_calls = {'n': 0}
+
+        def _flaky_px(*args, **kwargs):
+            st = mr.load_state(store, 'GOLD')
+            if st.get('stage') == 'evaluating':
+                hold_calls['n'] += 1
+                # Let a few holdout steps mutate state, then fail the cycle.
+                if hold_calls['n'] >= 3:
+                    raise RuntimeError('injected_holdout_fault')
+            return orig_px(*args, **kwargs)
+
+        mr.period_x_at = _flaky_px
+        try:
+            candles = _candles(200, trend=0.04, spread=0.02)
+            mr.reset_state(store, 'GOLD')
+            state = mr.run_prep_eval(
+                store, brain, candles, tick_size=0.01, spread_fallback=0.02)
+        finally:
+            mr.period_x_at = orig_px
+            brain._core_snapshot = real_snap
+
+        assert state.get('holdout_error') == 'RuntimeError'
+        assert state.get('holdout_state_restored') is True
+        assert 'post_train' in captured
+        exp = captured['post_train']
+        assert brain.core.steps == exp['steps']
+        assert np.allclose(brain.core.last_z, exp['last_z'])
+        assert np.allclose(brain.core.h, exp['h'])
+        assert np.allclose(brain.core.c, exp['c'])
+        assert np.allclose(brain.core.mu, exp['mu'])
+        if exp['last_transition'] is None:
+            assert brain.core.last_transition is None
+        else:
+            assert brain.core.last_transition is not None
+            for k, v in exp['last_transition'].items():
+                if isinstance(v, np.ndarray):
+                    assert np.allclose(brain.core.last_transition[k], v)
 
 
 # —— 4. slip_ratio / spread_bps meanings ————————————————

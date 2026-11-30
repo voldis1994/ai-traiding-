@@ -5362,7 +5362,10 @@ class SingleTradeEngine:
             if promoted:
                 self.store.event('bracket','SL/TP shape promoted from cash P&L history',promoted)
                 learning_generation.bump(self.store,'bracket_shape_promoted')
-        if repeats>0 and self.brain.core.last_z is not None:
+        # Skip grow/prune when learn_gate rolled ΔW back — restored last_z must
+        # not expand architecture after a rejected closed-trade update.
+        rolled_back=bool((gate_decision or {}).get('rolled_back'))
+        if repeats>0 and self.brain.core.last_z is not None and not rolled_back:
             grow_th=float(sp['grow_error_threshold'])
             nmax=int(sp.get('max_neurons',64))
             cooldown=int(sp.get('birth_cooldown_steps',24))

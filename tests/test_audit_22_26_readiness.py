@@ -148,6 +148,8 @@ def test_cold_start_first_manual_close_releases_prep_block():
         released = engine._maybe_release_cold_start_prep()
         assert released and released['ready'] is True
         assert released.get('cold_start_open') is True
+        assert released.get('execution_allowed') is True
+        assert released.get('validation_passed') is False
         assert brain.trading_readiness()['ready'] is True
         gates = engine.live_open_gates('BUY')
         assert gates['allowed'] is True

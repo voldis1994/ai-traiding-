@@ -977,7 +977,14 @@ class AdaptiveBrain:
         from . import model_readiness
         if not self.epic:return None
         state=model_readiness.load_state(self.store,self.epic)
-        state.update({'ready':True,'stage':'ready','reason':reason})
+        state['stage']='ready'
+        model_readiness._apply_permission(
+            state,
+            execution_allowed=True,
+            validation_passed=True,
+            permission_reason='operator_override',
+            reason=reason,
+        )
         return model_readiness.save_state(self.store,self.epic,state)
 
     def learn_from_trade(self, transition, label, *, lr=None, won=False,

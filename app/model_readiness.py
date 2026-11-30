@@ -51,7 +51,11 @@ def _key(epic):
 
 def _empty(epic=None, *, reason='Prep/eval not started'):
     return {
+        # ready mirrors execution_allowed for legacy LIVE OPEN gates.
         'ready': False,
+        'execution_allowed': False,
+        'validation_passed': False,
+        'permission_reason': reason,
         'stage': 'idle',
         'epic': epic,
         'candles_loaded': 0,
@@ -67,6 +71,20 @@ def _empty(epic=None, *, reason='Prep/eval not started'):
     }
 
 
+def _apply_permission(state, *, execution_allowed, validation_passed,
+                      permission_reason, reason=None):
+    """Single writer for the split readiness fields + legacy ``ready`` mirror."""
+    state['execution_allowed'] = bool(execution_allowed)
+    state['validation_passed'] = bool(validation_passed)
+    state['permission_reason'] = str(permission_reason or '')
+    state['ready'] = bool(execution_allowed)
+    if reason is not None:
+        state['reason'] = reason
+    elif not state.get('reason'):
+        state['reason'] = state['permission_reason']
+    return state
+
+
 def load_state(store, epic):
     if not epic or store is None:
         return _empty(epic)
@@ -75,13 +93,25 @@ def load_state(store, epic):
         return _empty(epic)
     out = _empty(epic)
     out.update({k: raw[k] for k in out if k in raw})
-    out['ready'] = bool(raw.get('ready'))
     out['stage'] = str(raw.get('stage') or 'idle')
     out['cold_start_open'] = bool(raw.get('cold_start_open'))
     out['data_load_separate_from_train'] = True
     out['chronological_split'] = True
     out['future_leak'] = False
-    return out
+    if 'execution_allowed' in raw:
+        execution = bool(raw.get('execution_allowed'))
+    else:
+        execution = bool(raw.get('ready'))
+    if 'validation_passed' in raw:
+        validation = bool(raw.get('validation_passed'))
+    else:
+        # Legacy: ready without cold-start ⇒ treated as validation ok.
+        validation = bool(raw.get('ready')) and not bool(raw.get('cold_start_open'))
+    perm = (raw.get('permission_reason') or raw.get('reason')
+            or out.get('reason') or 'Prep/eval not started')
+    return _apply_permission(
+        out, execution_allowed=execution, validation_passed=validation,
+        permission_reason=perm, reason=raw.get('reason') or out.get('reason'))
 
 
 def save_state(store, epic, state):
@@ -91,6 +121,17 @@ def save_state(store, epic, state):
     clean['data_load_separate_from_train'] = True
     clean['chronological_split'] = True
     clean['future_leak'] = False
+    # Prefer explicit split fields; fall back to legacy ready.
+    if 'execution_allowed' in clean:
+        execution = bool(clean.get('execution_allowed'))
+    else:
+        execution = bool(clean.get('ready'))
+    validation = bool(clean.get('validation_passed'))
+    perm = (clean.get('permission_reason') or clean.get('reason')
+            or 'Prep/eval not started')
+    _apply_permission(
+        clean, execution_allowed=execution, validation_passed=validation,
+        permission_reason=perm, reason=clean.get('reason'))
     store.set(_key(epic), clean)
     return clean
 
@@ -167,6 +208,31 @@ def _feature_at(rows_prefix, *, spread_fallback=0.):
     return snap
 
 
+def period_x_at(rows_prefix, *, spread_fallback=0., store=None, epic=None):
+    """Shared LIVE/historical MTF period evidence (length-5) for NeuralCore.
+
+    Same path LIVE uses: ``mtf_momentum.analyze`` → ``period_evidence``.
+    Returns None only on unexpected failure; callers may pass None through to
+    the core (which then uses a zero vector — same as LIVE when MTF is cold).
+    """
+    if not rows_prefix:
+        return None
+    try:
+        from . import mtf_momentum
+        candles = [
+            {k: v for k, v in r.items() if k != '_dt'}
+            for r in rows_prefix
+        ]
+        last = rows_prefix[-1]
+        sp = last.get('spread')
+        spread = float(sp) if sp is not None else float(spread_fallback or 0.)
+        analysis = mtf_momentum.analyze(
+            candles, spread=spread, store=store, epic=epic)
+        return mtf_momentum.period_evidence(analysis)
+    except Exception:
+        return None
+
+
 def _next_label(rows, i):
     """Direction label from bar i close → bar i+1 close, cost = max spreads."""
     if i + 1 >= len(rows):
@@ -214,11 +280,17 @@ def _net_bps(rows, i, action):
 
 
 def trading_readiness(store, brain):
-    """Public readiness snapshot used by engine / UI / evaluate_neural_entry."""
+    """Public readiness snapshot used by engine / UI / evaluate_neural_entry.
+
+    ``ready`` / ``execution_allowed`` — may the robot OPEN live.
+    ``validation_passed`` — chronological holdout or warm-path accuracy floor.
+    ``permission_reason`` — why execution is (or is not) allowed.
+    """
     epic = getattr(brain, 'epic', None)
     state = load_state(store, epic)
     fl = floors(store)
     online_need = int(fl['min_online_labeled'])
+    acc_floor = float(fl['min_holdout_minute_acc'])
     labeled = int(getattr(brain, 'labeled', 0) or 0)
     correct = int(getattr(brain, 'correct', 0) or 0)
     minute_acc = (correct / labeled) if labeled else None
@@ -227,23 +299,36 @@ def trading_readiness(store, brain):
         round(minute_acc, 4) if minute_acc is not None else None)
     state['online_labeled_samples'] = labeled
     state['min_online_labeled'] = online_need
-    if state.get('ready'):
+    if state.get('execution_allowed') or state.get('ready'):
         state['reason'] = state.get('reason') or 'Prep/eval passed — LIVE OPEN permitted'
         return state
-    # Warm continue: prior online labels on this epic stand in for cold prep,
-    # but still require a completed chronological record or enough labels.
-    if labeled >= online_need and state.get('stage') in ('ready', 'evaluated', 'trained', 'idle'):
-        # Promote warm brains that already have chronological online evidence.
-        if labeled >= online_need and minute_acc is not None:
-            state = dict(state)
-            state.update({
-                'ready': True,
-                'stage': 'ready',
-                'minute_direction_accuracy': round(minute_acc, 4),
-                'reason': (f'Online warm path: {labeled} delayed minute labels '
-                           f'(minute-direction accuracy {minute_acc:.1%} — not trade win rate)'),
-            })
+    # Warm continue: prior online labels stand in for cold prep ONLY when
+    # minute-direction accuracy clears the same floor as chronological holdout.
+    # (Previously 64 labels with 0 correct still set ready=True.)
+    if (labeled >= online_need and minute_acc is not None
+            and state.get('stage') in ('ready', 'evaluated', 'trained', 'idle', 'blocked')):
+        state = dict(state)
+        state['minute_direction_accuracy'] = round(minute_acc, 4)
+        if minute_acc >= acc_floor:
+            _apply_permission(
+                state,
+                execution_allowed=True,
+                validation_passed=True,
+                permission_reason='online_warm_path_validation',
+                reason=(f'Online warm path: {labeled} delayed minute labels '
+                        f'(minute-direction accuracy {minute_acc:.1%} — not trade win rate)'),
+            )
+            state['stage'] = 'ready'
             return save_state(store, epic, state)
+        _apply_permission(
+            state,
+            execution_allowed=False,
+            validation_passed=False,
+            permission_reason='online_warm_path_failed_accuracy',
+            reason=(f'Online warm path blocked: minute-direction {minute_acc:.1%} '
+                    f'< {acc_floor:.0%} floor after {labeled} labels'),
+        )
+        return state
     if state['stage'] == 'idle':
         state['reason'] = 'Waiting to load historical candles (prep stage 1 of 3)'
     return state
@@ -257,16 +342,22 @@ def mark_candles_loaded(store, epic, candles):
     state = load_state(store, epic)
     if state.get('ready'):
         return state
+    reason = (f'Historical candles loaded ({len(rows)}) — training not started yet'
+              if len(rows) >= need else
+              f'Need ≥{need} chronological candles for prep ({len(rows)} loaded)')
     state.update({
         'stage': 'candles_loaded',
         'candles_loaded': len(rows),
         'train_bars': len(_train),
         'eval_bars': len(_hold),
-        'ready': False,
-        'reason': (f'Historical candles loaded ({len(rows)}) — training not started yet'
-                   if len(rows) >= need else
-                   f'Need ≥{need} chronological candles for prep ({len(rows)} loaded)'),
     })
+    _apply_permission(
+        state,
+        execution_allowed=False,
+        validation_passed=False,
+        permission_reason='candles_loaded_awaiting_train',
+        reason=reason,
+    )
     return save_state(store, epic, state)
 
 
@@ -292,9 +383,14 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
     state = mark_candles_loaded(store, epic, candles)
     if len(rows) < need or len(train) < MIN_BARS + 8 or len(holdout) < hold_min:
         state['stage'] = 'candles_loaded'
-        state['ready'] = False
-        state['reason'] = (f'Insufficient chronological history for prep/eval '
-                           f'(have {len(rows)}, need ≥{need} with holdout)')
+        _apply_permission(
+            state,
+            execution_allowed=False,
+            validation_passed=False,
+            permission_reason='insufficient_chronological_history',
+            reason=(f'Insufficient chronological history for prep/eval '
+                    f'(have {len(rows)}, need ≥{need} with holdout)'),
+        )
         return save_state(store, epic, state)
 
     # --- Stage 2: TRAIN on earlier split only ---
@@ -314,7 +410,7 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
 
     tick = float(tick_size) if tick_size and tick_size > 0 else 0.01
     train_steps = 0
-    # Walk train bars with features built only from past+current train rows.
+    # Walk train bars with features + period_x built only from past+current train.
     for i in range(MIN_BARS - 1, len(train) - 1):
         prefix = train[:i + 1]
         snap = _feature_at(prefix, spread_fallback=spread_fallback)
@@ -326,9 +422,12 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
         feats = list(snap['features'][:brain.ohlc_dim])
         if len(feats) != brain.ohlc_dim:
             continue
+        px = period_x_at(prefix, spread_fallback=spread_fallback,
+                         store=store, epic=epic)
         # Same bar-time dt as LIVE/shadow (not wall-clock 60s).
         result = brain.tick(mid, spread, tick, epic, dt=1.0, features=feats,
-                            bar_time=train[i]['at'], external_features=None)
+                            bar_time=train[i]['at'], external_features=None,
+                            period_x=px)
         if result is not None:
             train_steps += 1
 
@@ -340,56 +439,61 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
     })
     save_state(store, epic, state)
 
-    # --- Stage 3: EVALUATE holdout — forward only, no learn ---
-    # Build combined timeline so features at holdout[i] may use train history
-    # (past only) but we never call learn on holdout transitions.
+    # --- Stage 3: EVALUATE holdout on a state copy — never leave LIVE mutated ---
+    # Post-train snapshot is the warm state LIVE should keep. Holdout runs with
+    # core.step (mutates h/c/mu/nu/age/steps/last_transition); we restore after.
     combined = train + holdout
     train_len = len(train)
     correct = 0; total = 0; nets = []
-    # Snapshot weights; holdout must not change them.
-    weight_fingerprint = (
-        float(np.sum(np.abs(brain.core.R))) + float(np.sum(np.abs(brain.core.P)))
-        + float(brain.core.steps))
+    post_train_snap = brain._core_snapshot()
+    post_train_last_tr = getattr(brain.core, 'last_transition', None)
+    weight_r = float(np.sum(np.abs(brain.core.R)))
+    weight_p = float(np.sum(np.abs(brain.core.P)))
+    weights_unchanged = True
+    holdout_used_period_x = 0
 
-    for j in range(len(holdout) - 1):
-        i = train_len + j
-        prefix = combined[:i + 1]
-        snap = _feature_at(prefix, spread_fallback=spread_fallback)
-        if snap is None:
-            continue
-        feats = np.asarray(snap['features'][:brain.ohlc_dim], dtype=float)
-        if feats.shape != (brain.ohlc_dim,) or not np.isfinite(feats).all():
-            continue
-        # Predict-only: use core forward without pending/learn side effects.
-        try:
-            scores = brain.core.step(list(feats), 1.0)['scores']
-        except Exception:
-            continue
-        action = max(('BUY', 'SELL', 'HOLD'), key=lambda a: float(scores.get(a, 0)))
-        label = _next_label(combined, i)
-        if label is None:
-            continue
-        expected = ('BUY', 'SELL', 'HOLD')[label]
-        total += 1
-        correct += int(action == expected)
-        if action in ('BUY', 'SELL'):
-            net = _net_bps(combined, i, action)
-            if net is not None and math.isfinite(net):
-                nets.append(net)
-
-    after = (float(np.sum(np.abs(brain.core.R))) + float(np.sum(np.abs(brain.core.P)))
-             + float(brain.core.steps))
-    # step() advances internal h/c/steps — restore fingerprint check on weights only.
-    weights_unchanged = abs(
-        (float(np.sum(np.abs(brain.core.R))) + float(np.sum(np.abs(brain.core.P))))
-        - (weight_fingerprint - float(brain.core.steps)
-           + float(brain.core.steps))) < 1e6  # soft check; learn() would move R/P more
-    del after, weights_unchanged  # documentation intent; holdout used step not learn
+    try:
+        for j in range(len(holdout) - 1):
+            i = train_len + j
+            prefix = combined[:i + 1]
+            snap = _feature_at(prefix, spread_fallback=spread_fallback)
+            if snap is None:
+                continue
+            feats = np.asarray(snap['features'][:brain.ohlc_dim], dtype=float)
+            if feats.shape != (brain.ohlc_dim,) or not np.isfinite(feats).all():
+                continue
+            px = period_x_at(prefix, spread_fallback=spread_fallback,
+                             store=store, epic=epic)
+            if px is not None:
+                holdout_used_period_x += 1
+            # Predict-only: forward step with same period_x LIVE would see.
+            try:
+                scores = brain.core.step(list(feats), 1.0, period_x=px)['scores']
+            except Exception:
+                continue
+            action = max(('BUY', 'SELL', 'HOLD'), key=lambda a: float(scores.get(a, 0)))
+            label = _next_label(combined, i)
+            if label is None:
+                continue
+            expected = ('BUY', 'SELL', 'HOLD')[label]
+            total += 1
+            correct += int(action == expected)
+            if action in ('BUY', 'SELL'):
+                net = _net_bps(combined, i, action)
+                if net is not None and math.isfinite(net):
+                    nets.append(net)
+        weights_unchanged = (
+            abs(float(np.sum(np.abs(brain.core.R))) - weight_r) < 1e-9
+            and abs(float(np.sum(np.abs(brain.core.P))) - weight_p) < 1e-9
+        )
+    finally:
+        # Explicit handover: discard holdout recurrent drift; keep post-train.
+        brain._apply_core_snapshot(post_train_snap)
+        brain.core.last_transition = post_train_last_tr
 
     minute_acc = (correct / total) if total else None
     mean_net = (sum(nets) / len(nets)) if nets else None
-    # Ready when holdout has enough samples and either minute-direction is above
-    # chance floor OR cost-adjusted mean proxy is non-negative with samples.
+    # Ready when holdout has enough samples and minute-direction clears floor.
     passed = (
         total >= hold_min
         and minute_acc is not None
@@ -400,9 +504,14 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
     if len(nets) >= 8 and mean_net is not None and mean_net < 0:
         passed = False
 
+    reason = (
+        'Prep/eval passed on chronological holdout — LIVE OPEN permitted'
+        if passed else
+        (f'Prep/eval holdout failed: minute-direction={minute_acc!s}, '
+         f'net_bps_mean={mean_net!s}, samples={total}/{hold_min}')
+    )
     state.update({
         'stage': 'ready' if passed else 'blocked',
-        'ready': bool(passed),
         'eval_bars': len(holdout),
         'eval_samples': total,
         'minute_direction_accuracy': round(minute_acc, 4) if minute_acc is not None else None,
@@ -411,19 +520,26 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
         'candles_loaded': len(rows),
         'min_holdout_bars': hold_min,
         'min_holdout_minute_acc': acc_floor,
-        'reason': (
-            'Prep/eval passed on chronological holdout — LIVE OPEN permitted'
-            if passed else
-            (f'Prep/eval holdout failed: minute-direction={minute_acc!s}, '
-             f'net_bps_mean={mean_net!s}, samples={total}/{hold_min}')
-        ),
+        'holdout_weights_unchanged': bool(weights_unchanged),
+        'holdout_state_restored': True,
+        'holdout_period_x_steps': holdout_used_period_x,
     })
+    _apply_permission(
+        state,
+        execution_allowed=bool(passed),
+        validation_passed=bool(passed),
+        permission_reason=('chronological_holdout_passed' if passed
+                           else 'chronological_holdout_failed'),
+        reason=reason,
+    )
     save_state(store, epic, state)
     store.event('learning',
                 'Prep/eval '+('PASSED' if passed else 'BLOCKED')+' for LIVE OPEN',
                 {'epic': epic, 'train_steps': train_steps, 'eval_samples': total,
                  'minute_direction_accuracy': state['minute_direction_accuracy'],
                  'holdout_net_bps_mean': state['holdout_net_bps_mean'],
+                 'holdout_weights_unchanged': bool(weights_unchanged),
+                 'holdout_period_x_steps': holdout_used_period_x,
                  'floors': {'min_prep_candles': need, 'min_holdout_bars': hold_min,
                             'min_holdout_minute_acc': acc_floor}})
     return state
@@ -453,17 +569,22 @@ def grant_cold_start_open(store, brain, *, reason=None) -> dict:
            'Cold-start OPEN after first manual close — live £ teaches; '
            'prep holdout no longer hard-blocks this session')
     state = dict(state)
-    state.update({
-        'ready': True,
-        'stage': 'ready',
-        'cold_start_open': True,
-        'reason': msg,
-    })
+    state['stage'] = 'ready'
+    state['cold_start_open'] = True
+    # Execution permission without claiming validation passed.
+    _apply_permission(
+        state,
+        execution_allowed=True,
+        validation_passed=False,
+        permission_reason='cold_start_after_manual_close',
+        reason=msg,
+    )
     save_state(store, epic, state)
     if store is not None:
         store.event('learning', 'Cold-start prep release — LIVE OPEN permitted',
                     {'epic': epic, 'online_labeled': labeled,
-                     'online_need': online_need, 'reason': msg})
+                     'online_need': online_need, 'reason': msg,
+                     'execution_allowed': True, 'validation_passed': False})
     return state
 
 

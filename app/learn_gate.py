@@ -94,7 +94,8 @@ def score_feature_holdout(brain, rows, *, restore=True):
             if x.size!=dim or not np.all(np.isfinite(x)):
                 continue
             try:
-                out=brain.core.step(x,dt=NEURAL_BAR_DT)
+                px=r.get('period_x')
+                out=brain.core.step(x,dt=NEURAL_BAR_DT,period_x=px)
             except Exception:
                 continue
             action=out.get('action')

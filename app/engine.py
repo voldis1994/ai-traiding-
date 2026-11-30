@@ -2125,6 +2125,21 @@ class SingleTradeEngine:
         """Persist completed broker M1 bars as HISTORICAL (never the forming bucket)."""
         current_bucket=candle_bucket(now())
         n=0
+        mon=getattr(self,'live_api_monitor',None)
+        # LIVE API monitor: independent of neural/shadow — best-effort only.
+        if mon is not None:
+            try:
+                def _lookup(bar_at, _epic=epic):
+                    row=self.store.db.execute(
+                        'SELECT open,high,low,close FROM candles WHERE epic=? AND at=?',
+                        (_epic,str(bar_at))).fetchone()
+                    if not row:
+                        return None
+                    return {'open':row[0],'high':row[1],'low':row[2],'close':row[3]}
+                mon.set_epic(epic)
+                mon.observe_price_rows(epic,prices,store_lookup=_lookup)
+            except Exception:
+                pass
         for p in prices or []:
             def midprice(name,row=p):
                 item=row.get(name) or {};b=_num(item.get('bid'));a=_num(item.get('ask'))
@@ -6638,6 +6653,10 @@ class SingleTradeEngine:
                 'mtf_momentum':self._mtf_snapshot_for_ui(),
                 'hard_risk':hr_snap,'day_book':db_snap,
                 'forward_live':forward_live.snapshot(self.store),
+                'live_api_monitor':(
+                    self.live_api_monitor.snapshot()
+                    if getattr(self,'live_api_monitor',None) is not None
+                    else None),
                 'situation_memory':situation_memory.snapshot(self.store),
                 'entry_eligible':bool(self.market_context.get('ready') and self.mandate and not self.positions and self.last_closed_step>=0 and self.armed and self.execution_enabled and not self.store.unresolved() and readiness.get('ready')),
                 'entry_signal_validated':bool(evaluation and evaluation.get('action') in ('BUY','SELL')),

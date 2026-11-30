@@ -434,6 +434,46 @@ async def admin_clients(_:dict=Depends(require_admin)):
 async def admin_overview(_:dict=Depends(require_admin)):
     return {'ok':True,**hub.admin_overview()}
 
+@app.get('/api/admin/live-api-monitor')
+async def admin_live_api_monitor(_:dict=Depends(require_admin)):
+    """Realtime LIVE API quality board (WS/REST/M1) — independent of neural."""
+    return hub.live_api_monitor_fleet()
+
+@app.get('/api/admin/clients/{client_id}/live-api-monitor')
+async def admin_client_live_api_monitor(client_id:int,_:dict=Depends(require_admin)):
+    if not platform.get_client(client_id):
+        raise HTTPException(404,'Client not found')
+    from .live_api_monitor import empty_snapshot
+    rt=hub.get(client_id)
+    mon=getattr(rt.engine,'live_api_monitor',None) if rt and rt.engine else None
+    if mon is None:
+        return empty_snapshot(client_id=client_id,reason='Robot nav palaists')
+    return mon.snapshot()
+
+@app.get('/api/admin/clients/{client_id}/live-api-monitor.csv')
+async def admin_client_live_api_monitor_csv(client_id:int,_:dict=Depends(require_admin)):
+    """Download measurement history CSV for one client."""
+    from fastapi.responses import FileResponse
+    if not platform.get_client(client_id):
+        raise HTTPException(404,'Client not found')
+    rt=hub.get(client_id)
+    mon=getattr(rt.engine,'live_api_monitor',None) if rt and rt.engine else None
+    path=None
+    if mon is not None:
+        try:
+            mon.flush()
+        except Exception:
+            pass
+        path=getattr(mon,'csv_path',None)
+    if path is None:
+        path=platform.account_data_dir(client_id)/'live_api_monitor.csv'
+    path=__import__('pathlib').Path(path)
+    if not path.exists():
+        raise HTTPException(404,'CSV vēsture vēl nav izveidota')
+    return FileResponse(
+        path,media_type='text/csv',
+        filename=f'live_api_monitor_c{client_id}.csv')
+
 @app.get('/api/admin/clients/{client_id}/structure-view')
 async def admin_client_structure_view(client_id:int,n:int=90,_:dict=Depends(require_admin)):
     """Per-client OHLC + swing S/R + prospective entry zones (Admin mini chart)."""

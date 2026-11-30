@@ -166,6 +166,8 @@ class LiveApiMonitor:
         self._ws_error: Optional[str] = None
         self._flush_lock = threading.Lock()
         self._flushing = False
+        self._flush_thread: Optional[threading.Thread] = None
+        self._closed = False
         self._clock = None  # optional callable for tests: () -> aware UTC datetime
         try:
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -640,15 +642,16 @@ class LiveApiMonitor:
 
     def _schedule_flush(self) -> None:
         with self._flush_lock:
-            if self._flushing:
+            if self._closed or self._flushing:
                 return
             with self._lock:
                 pending = bool(self._csv_buf)
             if not pending:
                 return
             self._flushing = True
-        t = threading.Thread(target=self._flush_csv_worker, name='live-api-csv',
-                             daemon=True)
+            t = threading.Thread(target=self._flush_csv_worker, name='live-api-csv',
+                                 daemon=True)
+            self._flush_thread = t
         t.start()
 
     def _drain_csv_rows(self) -> list:
@@ -692,7 +695,11 @@ class LiveApiMonitor:
 
     def flush(self) -> None:
         """Synchronous flush (tests / shutdown) — waits for any background writer."""
-        # Wait briefly for an in-flight daemon flush, then drain leftovers.
+        # Join in-flight daemon so tempdir cleanup cannot race an open CSV.
+        with self._flush_lock:
+            t = self._flush_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
         for _ in range(200):
             with self._flush_lock:
                 busy = self._flushing
@@ -706,6 +713,13 @@ class LiveApiMonitor:
         finally:
             with self._flush_lock:
                 self._flushing = False
+                self._flush_thread = None
+
+    def close(self) -> None:
+        """Drain CSV and stop scheduling background flushes (safe for tempdirs)."""
+        with self._flush_lock:
+            self._closed = True
+        self.flush()
 
 
 def empty_snapshot(*, client_id=None, reason='Monitor not started') -> dict:

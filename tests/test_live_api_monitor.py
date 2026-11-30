@@ -42,6 +42,7 @@ def test_ws_latency_quotes_per_sec_and_status_bands():
         assert snap['quotes_per_sec'] is not None
         assert snap['status']['ws_latency'] in ('green', 'yellow', 'red')
         assert snap['overall'] in ('green', 'yellow', 'red', 'unknown')
+        mon.close()
 
 
 def test_rest_latency_recorded():
@@ -54,7 +55,7 @@ def test_rest_latency_recorded():
         assert snap['rest_ms']['min'] == pytest.approx(220)
         assert snap['rest_ms']['max'] == pytest.approx(900)
         assert snap['status']['rest'] in ('green', 'yellow')
-        mon.flush()
+        mon.close()
 
 
 def test_m1_publish_gaps_corrections_and_csv():
@@ -91,7 +92,7 @@ def test_m1_publish_gaps_corrections_and_csv():
         assert snap['corrections_recent'] == 1
         assert snap['status_window_minutes'] == 60
         assert snap['status']['gaps'] in ('yellow', 'red')
-        mon.flush()
+        mon.close()
         text = path.read_text(encoding='utf-8')
         assert 'utc_received' in text
         assert 'm1_publish' in text
@@ -133,7 +134,7 @@ def test_observe_price_rows_detects_gap_and_correction():
         snap = mon.snapshot()
         assert snap['corrections_recent'] >= 1
         assert snap['gaps_recent'] >= 1
-        mon.flush()  # sync CSV so tempdir cleanup is not racing a daemon write
+        mon.close()
 
 
 def test_empty_snapshot_and_thresholds_present():
@@ -154,3 +155,4 @@ def test_note_methods_never_raise_on_garbage():
         mon.note_gaps(missing_ats=None)
         mon.observe_price_rows('X', None)
         assert mon.snapshot()['ok'] is True
+        mon.close()

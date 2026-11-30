@@ -217,6 +217,7 @@ def test_m1_latency_only_after_candle_close_no_duplicates():
             received_utc=open_dt + timedelta(minutes=1, seconds=2),
             source='BOOTSTRAP')
         assert mon.snapshot()['m1_publish_ms']['n'] == 1
+        mon.close()
 
 
 def test_csv_every_eighth_ws_quote_by_total_count():
@@ -228,7 +229,7 @@ def test_csv_every_eighth_ws_quote_by_total_count():
         for i in range(480):
             mon.note_ws_quote(broker_ts=broker, received_utc=recv, epic='GOLD',
                               bid=1.0, ask=1.1)
-        mon.flush()
+        mon.close()
         rows = [ln for ln in path.read_text().splitlines() if ',ws_quote,' in ln]
         assert len(rows) == 60
         assert mon._ws_quote_count == 480
@@ -262,6 +263,6 @@ def test_gaps_corrections_status_uses_60_minute_window():
         assert snap2['corrections_recent'] == 0
         assert snap2['status']['gaps'] == 'green'
         assert snap2['status']['corrections'] == 'green'
-        mon.flush()
+        mon.close()
         csv = Path(d).joinpath('g.csv').read_text()
         assert 'gap' in csv and 'ohlc_correction' in csv

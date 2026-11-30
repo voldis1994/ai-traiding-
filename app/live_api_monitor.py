@@ -20,10 +20,12 @@ from typing import Any, Optional
 _WS_WINDOW = 240
 _REST_WINDOW = 120
 _M1_WINDOW = 90
-_GAP_WINDOW = 60
-_CORR_WINDOW = 60
+_GAP_WINDOW = 120
+_CORR_WINDOW = 120
 _CSV_BUFFER = 256
 _QUOTE_RATE_SECS = 10.0
+_STATUS_WINDOW = timedelta(minutes=60)
+_WS_CSV_EVERY = 8
 
 # Quality bands — latency-like metrics: lower is better.
 # quotes_per_sec is inverted (higher is better).
@@ -43,7 +45,16 @@ CSV_FIELDS = (
 )
 
 
-def _utc_now() -> datetime:
+def _utc_now(clock=None) -> datetime:
+    if callable(clock):
+        try:
+            dt = clock()
+            if isinstance(dt, datetime):
+                if dt.tzinfo is None:
+                    return dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc)
+        except Exception:
+            pass
     return datetime.now(timezone.utc)
 
 
@@ -150,10 +161,14 @@ class LiveApiMonitor:
         self._seen_m1_bars: set[str] = set()
         self._seen_gap_keys: set[str] = set()
         self._seen_corr_keys: set[str] = set()
+        self._ws_quote_count = 0
         self._ws_connected = False
         self._ws_error: Optional[str] = None
         self._flush_lock = threading.Lock()
         self._flushing = False
+        self._flush_thread: Optional[threading.Thread] = None
+        self._closed = False
+        self._clock = None  # optional callable for tests: () -> aware UTC datetime
         try:
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
         except Exception:
@@ -175,11 +190,15 @@ class LiveApiMonitor:
 
     def note_ws_quote(self, *, broker_ts=None, received_utc=None, epic=None,
                       bid=None, ask=None) -> Optional[float]:
-        """Record one WS quote. Returns latency_ms or None."""
+        """Record one WS quote. Returns latency_ms or None.
+
+        CSV keeps every ``_WS_CSV_EVERY``-th quote via total receive counter
+        (``total_count % 8 == 0``), independent of deque maxlen.
+        """
         try:
-            recv = received_utc or _utc_now()
+            recv = received_utc or _utc_now(self._clock)
             if not isinstance(recv, datetime):
-                recv = _utc_now()
+                recv = _utc_now(self._clock)
             elif recv.tzinfo is None:
                 recv = recv.replace(tzinfo=timezone.utc)
             broker_dt = parse_broker_ts(broker_ts)
@@ -195,24 +214,28 @@ class LiveApiMonitor:
                     self.epic = str(epic)
                 self._ws_connected = True
                 self._last_ws_at = recv
+                self._ws_quote_count += 1
+                count = self._ws_quote_count
                 self._quote_times.append(mono)
                 if latency is not None and math.isfinite(latency):
                     self._ws_latencies.append(float(latency))
                 qps = self._quotes_per_sec_unlocked(mono)
-            self._enqueue_csv({
-                'utc_received': _iso(recv),
-                'event': 'ws_quote',
-                'epic': epic or self.epic,
-                'broker_ts_utc': _iso(broker_dt),
-                'latency_ms': round(latency, 3) if latency is not None else '',
-                'rest_ms': '',
-                'method': '',
-                'path': '',
-                'status': '',
-                'quotes_per_sec': round(qps, 3) if qps is not None else '',
-                'bar_at': '',
-                'detail': f'bid={bid};ask={ask}' if bid is not None else '',
-            }, sample_every=8)
+            if count % _WS_CSV_EVERY == 0:
+                self._enqueue_csv({
+                    'utc_received': _iso(recv),
+                    'event': 'ws_quote',
+                    'epic': epic or self.epic,
+                    'broker_ts_utc': _iso(broker_dt),
+                    'latency_ms': round(latency, 3) if latency is not None else '',
+                    'rest_ms': '',
+                    'method': '',
+                    'path': '',
+                    'status': '',
+                    'quotes_per_sec': round(qps, 3) if qps is not None else '',
+                    'bar_at': '',
+                    'detail': f'bid={bid};ask={ask};n={count}' if bid is not None
+                              else f'n={count}',
+                })
             return latency
         except Exception:
             return None
@@ -248,23 +271,31 @@ class LiveApiMonitor:
             return
 
     def note_m1_publish(self, *, bar_at, received_utc=None, epic=None,
-                        source='HISTORICAL') -> Optional[float]:
-        """M1 close→receive delay. ``bar_at`` is candle open UTC."""
+                        source='LIVE') -> Optional[float]:
+        """M1 close→receive delay. ``bar_at`` is candle open UTC.
+
+        Still-open bars (recv before open+1m) are skipped and NOT marked measured.
+        ``source='BOOTSTRAP'`` is logged to CSV but excluded from LIVE status avg.
+        """
         try:
-            recv = received_utc or _utc_now()
+            recv = received_utc or _utc_now(self._clock)
             if not isinstance(recv, datetime):
-                recv = _utc_now()
+                recv = _utc_now(self._clock)
             elif recv.tzinfo is None:
                 recv = recv.replace(tzinfo=timezone.utc)
             open_dt = parse_broker_ts(bar_at)
             if open_dt is None:
                 return None
             close_expected = open_dt + timedelta(minutes=1)
+            # Candle still forming — zero measurements, do not mark seen.
+            if recv < close_expected:
+                return None
             latency = (recv - close_expected).total_seconds() * 1000.0
-            if latency < -60_000 or latency > 3_600_000:
-                # Ignore absurd skew / bootstrap of ancient history.
+            if latency > 3_600_000:
+                # Ignore ancient history pages.
                 return None
             key = str(bar_at)
+            src = str(source or 'LIVE').upper()
             with self._lock:
                 if epic:
                     self.epic = str(epic)
@@ -274,9 +305,14 @@ class LiveApiMonitor:
                     return None
                 self._seen_m1_bars.add(key)
                 if len(self._seen_m1_bars) > 500:
-                    # Drop oldest-ish by rebuilding from recent publish deque keys.
                     self._seen_m1_bars = set(list(self._seen_m1_bars)[-200:])
-                self._m1_publish.append(float(latency))
+                # LIVE stream only feeds status aggregates.
+                if src != 'BOOTSTRAP':
+                    self._m1_publish.append({
+                        'ms': float(latency),
+                        'at': recv,
+                        'bar_at': key,
+                    })
                 self._last_m1_at = key
             self._enqueue_csv({
                 'utc_received': _iso(recv),
@@ -290,7 +326,7 @@ class LiveApiMonitor:
                 'status': '',
                 'quotes_per_sec': '',
                 'bar_at': key,
-                'detail': f'source={source}',
+                'detail': f'source={src}',
             })
             self._schedule_flush()
             return latency
@@ -314,6 +350,10 @@ class LiveApiMonitor:
                 return
             detail = ';'.join(fields)
             corr_key = f'{bar_at}|{detail}'
+            if not isinstance(recv, datetime):
+                recv = _utc_now(self._clock)
+            elif recv.tzinfo is None:
+                recv = recv.replace(tzinfo=timezone.utc)
             with self._lock:
                 if epic:
                     self.epic = str(epic)
@@ -323,12 +363,13 @@ class LiveApiMonitor:
                 if len(self._seen_corr_keys) > 400:
                     self._seen_corr_keys = set(list(self._seen_corr_keys)[-150:])
                 self._corrections.append({
-                    'at': _iso(recv if isinstance(recv, datetime) else _utc_now()),
+                    'at': recv,
+                    'at_iso': _iso(recv),
                     'bar_at': str(bar_at),
                     'detail': detail,
                 })
             self._enqueue_csv({
-                'utc_received': _iso(recv if isinstance(recv, datetime) else _utc_now()),
+                'utc_received': _iso(recv),
                 'event': 'ohlc_correction',
                 'epic': epic or self.epic,
                 'broker_ts_utc': '',
@@ -349,7 +390,11 @@ class LiveApiMonitor:
         try:
             if not missing_ats:
                 return
-            recv = received_utc or _utc_now()
+            recv = received_utc or _utc_now(self._clock)
+            if not isinstance(recv, datetime):
+                recv = _utc_now(self._clock)
+            elif recv.tzinfo is None:
+                recv = recv.replace(tzinfo=timezone.utc)
             miss = [str(x) for x in missing_ats if x is not None][:40]
             if not miss:
                 return
@@ -363,12 +408,13 @@ class LiveApiMonitor:
                 if len(self._seen_gap_keys) > 200:
                     self._seen_gap_keys = set(list(self._seen_gap_keys)[-80:])
                 self._gaps.append({
-                    'at': _iso(recv if isinstance(recv, datetime) else _utc_now()),
+                    'at': recv,
+                    'at_iso': _iso(recv),
                     'count': len(miss),
                     'missing': miss[:12],
                 })
             self._enqueue_csv({
-                'utc_received': _iso(recv if isinstance(recv, datetime) else _utc_now()),
+                'utc_received': _iso(recv),
                 'event': 'gap',
                 'epic': epic or self.epic,
                 'broker_ts_utc': '',
@@ -386,14 +432,18 @@ class LiveApiMonitor:
             return
 
     def observe_price_rows(self, epic, prices, *, store_lookup=None,
-                           received_utc=None) -> None:
+                           received_utc=None, source='LIVE') -> None:
         """Inspect a broker prices() payload for publish latency, corrections, gaps.
 
         ``store_lookup(at) -> dict|None`` returns prior OHLC for correction detect.
         Safe no-op on bad input — never raises into the robot poll loop.
         """
         try:
-            recv = received_utc or _utc_now()
+            recv = received_utc or _utc_now(self._clock)
+            if not isinstance(recv, datetime):
+                recv = _utc_now(self._clock)
+            elif recv.tzinfo is None:
+                recv = recv.replace(tzinfo=timezone.utc)
             rows = []
             for p in prices or []:
                 at = p.get('snapshotTimeUTC') or p.get('snapshotTime') or p.get('at')
@@ -427,11 +477,16 @@ class LiveApiMonitor:
                 if any(bar.get(k) is None for k in ('open', 'high', 'low', 'close')):
                     continue
                 rows.append((open_dt, bar))
-                # Only recent closes contribute to publish latency.
+                src = str(source or 'LIVE').upper()
+                # LIVE stream: only closed bars within 15m. Bootstrap is separate.
                 age_min = (recv - (open_dt + timedelta(minutes=1))).total_seconds() / 60.0
-                if -1.0 <= age_min <= 15.0:
+                if src == 'BOOTSTRAP':
+                    if 0 <= age_min <= 15.0:
+                        self.note_m1_publish(bar_at=bar_at, received_utc=recv,
+                                            epic=epic, source='BOOTSTRAP')
+                elif 0 <= age_min <= 15.0:
                     self.note_m1_publish(bar_at=bar_at, received_utc=recv,
-                                        epic=epic, source='HISTORICAL')
+                                        epic=epic, source='LIVE')
                 if callable(store_lookup):
                     try:
                         prev = store_lookup(bar_at)
@@ -476,11 +531,13 @@ class LiveApiMonitor:
         return n / _QUOTE_RATE_SECS
 
     def snapshot(self) -> dict:
-        """Admin-facing realtime card. May schedule a CSV flush (non-blocking)."""
+        """Admin-facing realtime card (60-minute sliding status window)."""
+        now = _utc_now(self._clock)
+        cutoff = now - _STATUS_WINDOW
         with self._lock:
             ws = list(self._ws_latencies)
             rest = list(self._rest_latencies)
-            m1 = list(self._m1_publish)
+            m1_raw = list(self._m1_publish)
             gaps = list(self._gaps)
             corrs = list(self._corrections)
             qps = self._quotes_per_sec_unlocked()
@@ -490,11 +547,32 @@ class LiveApiMonitor:
             connected = self._ws_connected
             ws_error = self._ws_error
             epic = self.epic
+            quote_n = self._ws_quote_count
+        # LIVE M1 samples (dict or legacy float).
+        m1_ms = []
+        for item in m1_raw:
+            if isinstance(item, dict):
+                at = item.get('at')
+                if isinstance(at, datetime) and at < cutoff:
+                    continue
+                try:
+                    m1_ms.append(float(item['ms']))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            else:
+                try:
+                    m1_ms.append(float(item))
+                except (TypeError, ValueError):
+                    continue
+        gaps_win = [g for g in gaps
+                    if isinstance(g.get('at'), datetime) and g['at'] >= cutoff]
+        corrs_win = [c for c in corrs
+                     if isinstance(c.get('at'), datetime) and c['at'] >= cutoff]
         ws_agg = _agg(ws)
         rest_agg = _agg(rest)
-        m1_agg = _agg(m1)
-        gap_count = sum(int(g.get('count') or 0) for g in gaps[-20:])
-        corr_count = len(corrs)
+        m1_agg = _agg(m1_ms)
+        gap_count = sum(int(g.get('count') or 0) for g in gaps_win)
+        corr_count = len(corrs_win)
         statuses = {
             'ws_latency': _status_lower_better(
                 ws_agg['avg'], **THRESHOLDS['ws_latency_ms']),
@@ -518,8 +596,16 @@ class LiveApiMonitor:
         for s in statuses.values():
             if rank.get(s, 1) > rank.get(overall, 0):
                 overall = s
-        # Snapshot stays in-memory only — CSV flush is scheduled from the
-        # hot-path buffer overflow / explicit flush (download), never here.
+
+        def _pub(rows):
+            out = []
+            for r in reversed(rows[-8:]):
+                item = dict(r)
+                if isinstance(item.get('at'), datetime):
+                    item['at'] = _iso(item['at'])
+                out.append(item)
+            return out
+
         return {
             'ok': True,
             'independent': True,
@@ -528,30 +614,26 @@ class LiveApiMonitor:
             'overall': overall,
             'ws_connected': connected,
             'ws_error': ws_error,
+            'ws_quote_count': quote_n,
             'ws_latency_ms': ws_agg,
             'rest_ms': rest_agg,
             'quotes_per_sec': round(qps, 3) if qps is not None else None,
             'm1_publish_ms': m1_agg,
             'gaps_recent': gap_count,
-            'gaps': list(reversed(gaps[-8:])),
+            'gaps': _pub(gaps_win),
             'corrections_recent': corr_count,
-            'corrections': list(reversed(corrs[-8:])),
+            'corrections': _pub(corrs_win),
+            'status_window_minutes': int(_STATUS_WINDOW.total_seconds() // 60),
             'last_ws_utc': _iso(last_ws),
             'last_rest_utc': _iso(last_rest),
             'last_m1_bar_at': last_m1,
             'csv_path': str(self.csv_path),
             'thresholds': THRESHOLDS,
             'status': statuses,
-            'updated_utc': _iso(_utc_now()),
+            'updated_utc': _iso(now),
         }
 
     def _enqueue_csv(self, row: dict, *, sample_every: int = 1) -> None:
-        if sample_every > 1:
-            # Keep CSV volume bounded on busy WS feeds.
-            with self._lock:
-                n = len(self._quote_times)
-            if n % sample_every != 0:
-                return
         with self._lock:
             self._csv_buf.append(row)
             overflow = len(self._csv_buf) > _CSV_BUFFER
@@ -560,15 +642,16 @@ class LiveApiMonitor:
 
     def _schedule_flush(self) -> None:
         with self._flush_lock:
-            if self._flushing:
+            if self._closed or self._flushing:
                 return
             with self._lock:
                 pending = bool(self._csv_buf)
             if not pending:
                 return
             self._flushing = True
-        t = threading.Thread(target=self._flush_csv_worker, name='live-api-csv',
-                             daemon=True)
+            t = threading.Thread(target=self._flush_csv_worker, name='live-api-csv',
+                                 daemon=True)
+            self._flush_thread = t
         t.start()
 
     def _drain_csv_rows(self) -> list:
@@ -612,7 +695,11 @@ class LiveApiMonitor:
 
     def flush(self) -> None:
         """Synchronous flush (tests / shutdown) — waits for any background writer."""
-        # Wait briefly for an in-flight daemon flush, then drain leftovers.
+        # Join in-flight daemon so tempdir cleanup cannot race an open CSV.
+        with self._flush_lock:
+            t = self._flush_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
         for _ in range(200):
             with self._flush_lock:
                 busy = self._flushing
@@ -626,6 +713,13 @@ class LiveApiMonitor:
         finally:
             with self._flush_lock:
                 self._flushing = False
+                self._flush_thread = None
+
+    def close(self) -> None:
+        """Drain CSV and stop scheduling background flushes (safe for tempdirs)."""
+        with self._flush_lock:
+            self._closed = True
+        self.flush()
 
 
 def empty_snapshot(*, client_id=None, reason='Monitor not started') -> dict:

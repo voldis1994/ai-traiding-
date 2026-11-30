@@ -90,6 +90,7 @@ function renderApiMonitorCard(m){
     </div>
     <div class="api-mon-foot">
       ${csv}
+      <span class="muted">statusa logs: ${esc(m.status_window_minutes||60)} min</span>
       <span class="muted">UTC ${esc((m.updated_utc||'').replace('T',' ').replace('Z','').slice(0,19)||'—')}</span>
       ${m.last_m1_bar_at?`<span class="muted">pēdējā M1 ${esc(String(m.last_m1_bar_at).slice(0,19))}</span>`:''}
     </div>
@@ -812,6 +813,14 @@ function renderCard(c){
         const qps=m.quotes_per_sec==null?'—':num(m.quotes_per_sec,1)+'/s';
         return `<div><span>API kvalitāte</span><strong class="ql-inline">${qlPill(m.overall,(m.overall||'').toUpperCase())}
           <span>WS ${esc(ws)} · ${esc(qps)}</span></strong></div>`;
+      })()}
+      ${(()=>{
+        const rd=a.model_readiness||{};
+        if(!rd.cold_start_open&&!rd.permission_reason)return '';
+        if(rd.validation_passed&&!rd.cold_start_open)return '';
+        const why=rd.permission_reason||rd.reason||'cold-start';
+        return `<div><span>Atļaujas iemesls</span><strong>${esc(why)}${
+          rd.validation_passed?'':' · validācija nav'}</strong></div>`;
       })()}
     </div>
     <div class="muted" style="padding:8px 14px;font-size:12px">${esc(e.neural_adapt_reason||e.last_reason||'')}${

@@ -42,6 +42,7 @@ def test_ws_latency_quotes_per_sec_and_status_bands():
         assert snap['quotes_per_sec'] is not None
         assert snap['status']['ws_latency'] in ('green', 'yellow', 'red')
         assert snap['overall'] in ('green', 'yellow', 'red', 'unknown')
+        mon.close()
 
 
 def test_rest_latency_recorded():
@@ -54,18 +55,27 @@ def test_rest_latency_recorded():
         assert snap['rest_ms']['min'] == pytest.approx(220)
         assert snap['rest_ms']['max'] == pytest.approx(900)
         assert snap['status']['rest'] in ('green', 'yellow')
-        mon.flush()
+        mon.close()
 
 
 def test_m1_publish_gaps_corrections_and_csv():
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / 'hist.csv'
         mon = LiveApiMonitor(path, client_id=3, epic='GOLD')
-        recv = datetime(2026, 10, 1, 12, 1, 2, tzinfo=timezone.utc)
+        open_dt = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
+        recv = open_dt + timedelta(minutes=1, seconds=2)
+        mon._clock = lambda: recv
+        # Still open — no measurement.
+        assert mon.note_m1_publish(
+            bar_at='2026-10-01T12:00:00+00:00',
+            received_utc=open_dt + timedelta(seconds=10),
+            source='LIVE') is None
         # Bar open 12:00 → close expected 12:01 → latency 2s.
-        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv)
+        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv,
+                            source='LIVE')
         # Duplicate bar must not double-count.
-        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv)
+        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv,
+                            source='LIVE')
         assert mon.snapshot()['m1_publish_ms']['n'] == 1
         assert mon.snapshot()['m1_publish_ms']['avg'] == pytest.approx(2000.0)
 
@@ -80,8 +90,9 @@ def test_m1_publish_gaps_corrections_and_csv():
         snap = mon.snapshot()
         assert snap['gaps_recent'] == 2
         assert snap['corrections_recent'] == 1
+        assert snap['status_window_minutes'] == 60
         assert snap['status']['gaps'] in ('yellow', 'red')
-        mon.flush()
+        mon.close()
         text = path.read_text(encoding='utf-8')
         assert 'utc_received' in text
         assert 'm1_publish' in text
@@ -123,7 +134,7 @@ def test_observe_price_rows_detects_gap_and_correction():
         snap = mon.snapshot()
         assert snap['corrections_recent'] >= 1
         assert snap['gaps_recent'] >= 1
-        mon.flush()  # sync CSV so tempdir cleanup is not racing a daemon write
+        mon.close()
 
 
 def test_empty_snapshot_and_thresholds_present():
@@ -144,3 +155,4 @@ def test_note_methods_never_raise_on_garbage():
         mon.note_gaps(missing_ats=None)
         mon.observe_price_rows('X', None)
         assert mon.snapshot()['ok'] is True
+        mon.close()

@@ -663,7 +663,17 @@ class RuntimeHub:
                     'entry_intent':view.get('entry_intent') or snap.get('entry_intent'),
                     'entry_trigger':view.get('entry_trigger') or snap.get('entry_trigger'),
                     'entry_wait':view.get('entry_wait') or snap.get('entry_wait'),
-                    'model_readiness':snap.get('model_readiness') or view.get('model_readiness'),
+                    'model_readiness':(snap.get('model_readiness')
+                                       or view.get('model_readiness')),
+                    'permission_reason':(
+                        (snap.get('model_readiness') or {}).get('permission_reason')
+                        or (view.get('model_readiness') or {}).get('permission_reason')),
+                    'validation_passed':bool(
+                        (snap.get('model_readiness') or view.get('model_readiness') or {})
+                        .get('validation_passed')),
+                    'cold_start_open':bool(
+                        (snap.get('model_readiness') or view.get('model_readiness') or {})
+                        .get('cold_start_open')),
                     'neural_close_diagnostic_only':True,
                     'neural_close_executable':False,
                     'neural_exit_intent':snap.get('neural_exit_intent'),

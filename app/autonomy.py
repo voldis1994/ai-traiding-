@@ -478,9 +478,9 @@ class AutoEvolution:
             evidence['economic_utility']=economic
             if not economic.get('allowed'):
                 # Do NOT permanently stall LIVE OPEN after ~64 M1 labels when
-                # prep/eval already passed — choppy GOLD often fails the 8-bar
-                # walk-forward proxy while argmax is still directional.
-                if isinstance(readiness,dict) and readiness.get('ready'):
+                # chronological holdout validation already passed.
+                if (isinstance(readiness,dict) and readiness.get('ready')
+                        and readiness.get('validation_passed')):
                     economic={
                         'allowed':True,'source':'prep_eval_holdout_fallback',
                         'online_utility_failed':True,
@@ -488,8 +488,24 @@ class AutoEvolution:
                         'samples':readiness.get('eval_samples'),
                         'minute_direction_accuracy':readiness.get('minute_direction_accuracy'),
                         'holdout_net_bps_mean':readiness.get('holdout_net_bps_mean'),
+                        'validation_passed':True,
+                        'permission_reason':readiness.get('permission_reason'),
                         'reason':('Online utility weak; prep/eval readiness stands in '
                                   '(score edge is not calibrated profit probability)'),
+                    }
+                    base['economic_utility']=economic
+                    evidence['economic_utility']=economic
+                elif isinstance(readiness,dict) and readiness.get('ready'):
+                    # Cold-start / operator allow without chronological validation.
+                    economic={
+                        'allowed':True,
+                        'source':'execution_permission',
+                        'validation_passed':bool(readiness.get('validation_passed')),
+                        'permission_reason':readiness.get('permission_reason')
+                                           or readiness.get('reason'),
+                        'cold_start_open':bool(readiness.get('cold_start_open')),
+                        'reason':('Execution allowed without prep_eval_holdout '
+                                  '(validation not passed)'),
                     }
                     base['economic_utility']=economic
                     evidence['economic_utility']=economic
@@ -497,16 +513,31 @@ class AutoEvolution:
                     return {**base,'action':'HOLD',
                             'reason':('Argmax '+direction+' but no cost-adjusted economic utility: '
                                       +str(economic.get('reason') or 'utility gate'))}
-        elif isinstance(readiness,dict) and readiness.get('ready'):
-            # Prep/eval holdout already measured cost-adjusted proxy — use that,
-            # still refusing to treat softmax edge as calibrated profit odds.
+        elif (isinstance(readiness,dict) and readiness.get('ready')
+              and readiness.get('validation_passed')):
+            # prep_eval_holdout only after a successful chronological holdout.
             economic={
                 'allowed':True,'source':'prep_eval_holdout',
                 'samples':readiness.get('eval_samples'),
                 'minute_direction_accuracy':readiness.get('minute_direction_accuracy'),
                 'holdout_net_bps_mean':readiness.get('holdout_net_bps_mean'),
+                'validation_passed':True,
+                'permission_reason':readiness.get('permission_reason'),
                 'reason':'Prep/eval holdout stands in for economic utility; '
                          'score edge is not calibrated profit probability',
+            }
+            base['economic_utility']=economic
+            evidence['economic_utility']=economic
+        elif isinstance(readiness,dict) and readiness.get('ready'):
+            economic={
+                'allowed':True,
+                'source':'execution_permission',
+                'validation_passed':False,
+                'permission_reason':readiness.get('permission_reason')
+                                   or readiness.get('reason'),
+                'cold_start_open':bool(readiness.get('cold_start_open')),
+                'reason':('Execution allowed (cold-start/operator); '
+                          'prep_eval_holdout not claimed without validation'),
             }
             base['economic_utility']=economic
             evidence['economic_utility']=economic

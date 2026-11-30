@@ -61,11 +61,20 @@ def test_m1_publish_gaps_corrections_and_csv():
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / 'hist.csv'
         mon = LiveApiMonitor(path, client_id=3, epic='GOLD')
-        recv = datetime(2026, 10, 1, 12, 1, 2, tzinfo=timezone.utc)
+        open_dt = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
+        recv = open_dt + timedelta(minutes=1, seconds=2)
+        mon._clock = lambda: recv
+        # Still open — no measurement.
+        assert mon.note_m1_publish(
+            bar_at='2026-10-01T12:00:00+00:00',
+            received_utc=open_dt + timedelta(seconds=10),
+            source='LIVE') is None
         # Bar open 12:00 → close expected 12:01 → latency 2s.
-        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv)
+        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv,
+                            source='LIVE')
         # Duplicate bar must not double-count.
-        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv)
+        mon.note_m1_publish(bar_at='2026-10-01T12:00:00+00:00', received_utc=recv,
+                            source='LIVE')
         assert mon.snapshot()['m1_publish_ms']['n'] == 1
         assert mon.snapshot()['m1_publish_ms']['avg'] == pytest.approx(2000.0)
 
@@ -80,6 +89,7 @@ def test_m1_publish_gaps_corrections_and_csv():
         snap = mon.snapshot()
         assert snap['gaps_recent'] == 2
         assert snap['corrections_recent'] == 1
+        assert snap['status_window_minutes'] == 60
         assert snap['status']['gaps'] in ('yellow', 'red')
         mon.flush()
         text = path.read_text(encoding='utf-8')

@@ -391,12 +391,28 @@ class AdaptiveBrain:
         self.weight_updates=0
 
     def _core_snapshot(self):
-        """In-memory clone of weights + schema so a failed restore can roll back."""
+        """In-memory clone of weights + schema so a failed restore can roll back.
+
+        Includes recurrent ``last_z`` and ``last_transition`` so historical
+        holdout / feature checks can fully restore LIVE core state.
+        """
         c=self.core
         c.ensure_period_params()
         names=('P','W','R','O','b','h','c','tau','tau_c','mu','nu','age','utility','G',
                'neuron_ids','period_logits','period_V')
         arrays={n:getattr(c,n).copy() for n in names if hasattr(c,n)}
+        last_z=getattr(c,'last_z',None)
+        if last_z is not None:
+            arrays['last_z']=np.asarray(last_z,dtype=float).copy()
+        last_tr=getattr(c,'last_transition',None)
+        last_tr_copy=None
+        if isinstance(last_tr,dict):
+            last_tr_copy={}
+            for k,v in last_tr.items():
+                if isinstance(v,np.ndarray):
+                    last_tr_copy[k]=v.copy()
+                else:
+                    last_tr_copy[k]=v
         return {
             'arrays':arrays,
             'n':c.n,'d':c.d,'steps':c.steps,'vbar':c.vbar,
@@ -407,14 +423,20 @@ class AdaptiveBrain:
             'ohlc_schema':self.ohlc_schema,'fusion_schema':self.fusion_schema,
             'model_version':self.model_version,
             'weight_updates':int(getattr(self,'weight_updates',0) or 0),
+            'last_transition':last_tr_copy,
         }
 
     def _apply_core_snapshot(self, snap):
         c=self.core
         for name,arr in snap['arrays'].items():
+            if name=='last_z':
+                continue
             setattr(c,name,arr.copy())
         c.n=int(snap['n']);c.d=int(snap['d'])
-        c.last_z=np.zeros(c.d)
+        if 'last_z' in snap['arrays']:
+            c.last_z=snap['arrays']['last_z'].copy()
+        else:
+            c.last_z=np.zeros(c.d)
         c.steps=int(snap['steps']);c.vbar=float(snap['vbar'])
         c.births=int(snap['births']);c.deaths=int(snap['deaths'])
         c.next_neuron_id=int(snap['next_neuron_id'])
@@ -424,6 +446,14 @@ class AdaptiveBrain:
         self.ohlc_schema=snap['ohlc_schema'];self.fusion_schema=snap['fusion_schema']
         self.model_version=int(snap['model_version'])
         self.weight_updates=int(snap.get('weight_updates') or 0)
+        last_tr=snap.get('last_transition')
+        if isinstance(last_tr,dict):
+            restored={}
+            for k,v in last_tr.items():
+                restored[k]=v.copy() if isinstance(v,np.ndarray) else v
+            c.last_transition=restored
+        elif 'last_transition' in snap:
+            c.last_transition=None
 
     def _read_weight_file(self, path, expected_epic=None):
         """Parse + validate a .npz brain file. Raises on corrupt/mismatch. No mutate."""
@@ -5311,7 +5341,10 @@ class SingleTradeEngine:
             if promoted:
                 self.store.event('bracket','SL/TP shape promoted from cash P&L history',promoted)
                 learning_generation.bump(self.store,'bracket_shape_promoted')
-        if repeats>0 and self.brain.core.last_z is not None:
+        # Skip grow/prune when learn_gate rolled ΔW back — restored last_z must
+        # not expand architecture after a rejected closed-trade update.
+        rolled_back=bool((gate_decision or {}).get('rolled_back'))
+        if repeats>0 and self.brain.core.last_z is not None and not rolled_back:
             grow_th=float(sp['grow_error_threshold'])
             nmax=int(sp.get('max_neurons',64))
             cooldown=int(sp.get('birth_cooldown_steps',24))

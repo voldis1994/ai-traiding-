@@ -18,8 +18,9 @@ def test_online_utility_fail_falls_back_to_readiness():
         scores={'BUY':0.54,'SELL':0.39,'HOLD':0.07}
         # Labeled history without contiguous prices → directional_evidence fails.
         history=[{'label':0,'scores':scores} for _ in range(70)]
-        ready={'ready':True,'eval_samples':40,'minute_direction_accuracy':0.4,
-               'holdout_net_bps_mean':0.1}
+        ready={'ready':True,'validation_passed':True,'eval_samples':40,
+               'minute_direction_accuracy':0.4,'holdout_net_bps_mean':0.1,
+               'permission_reason':'chronological_holdout_passed'}
         out=p.evaluate_neural_entry(scores,history=history,readiness=ready)
         assert out['action']=='BUY'
         assert out['proposal']=='BUY'

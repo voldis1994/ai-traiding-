@@ -56,19 +56,17 @@ def record_close(store, *, deal_id, epic=None, direction=None, pnl=None,
     if entry_v is not None and exit_v is not None and direction in ('BUY', 'SELL'):
         move = (exit_v - entry_v) if direction == 'BUY' else (entry_v - exit_v)
 
-    # 2) Slippage / spread cost — PRICE units only (never ÷ account-currency PnL).
-    # Position size must not change this diagnostic: 10× size used to look like
-    # 10× better execution when spread(price) / pnl(£) was used.
+    # 2) One meaning per spread metric (never ÷ account-currency PnL / size).
+    # slip_ratio = spread / |price_move| only for known non-zero move; else None.
+    # spread_bps = spread / entry * 10000 — separate metric.
     slip_ratio = None
-    slip_bps = None
+    slip_formula = None
+    spread_bps = None
     if spread_v > 0 and entry_v is not None and abs(entry_v) > 1e-12:
-        slip_bps = round((spread_v / abs(entry_v)) * 10000.0, 3)
+        spread_bps = round((spread_v / abs(entry_v)) * 10000.0, 3)
     if move is not None and abs(move) > 1e-12 and spread_v > 0:
-        # Spread as fraction of signed mid move (size-independent).
         slip_ratio = round(spread_v / abs(move), 4)
-    elif entry_v is not None and abs(entry_v) > 1e-12 and spread_v > 0:
-        # Fallback when move is unknown/flat: spread / entry (= bps/10000).
-        slip_ratio = round(spread_v / abs(entry_v), 6)
+        slip_formula = 'spread_over_move'
 
     # 3) Risk geometry vs ATR.
     sl_atr = (stop_d / atr_v) if (stop_d is not None and atr_v and atr_v > 0) else None
@@ -97,7 +95,10 @@ def record_close(store, *, deal_id, epic=None, direction=None, pnl=None,
         'move': round(move, 5) if move is not None else None,
         'spread': spread_v,
         'slip_ratio': slip_ratio,
-        'slip_bps': slip_bps,
+        'slip_formula': slip_formula,
+        'spread_bps': spread_bps,
+        # Alias kept for older Admin readers; same value as spread_bps.
+        'slip_bps': spread_bps,
         'stop_distance': stop_d,
         'profit_distance': profit_d,
         'atr': atr_v,
@@ -127,8 +128,8 @@ def snapshot(store, *, n=40) -> dict:
     """Admin/forward-test card: rolling live diagnostics."""
     empty = {
         'ok': False, 'n': 0, 'false_signal_rate': None, 'scratch_rate': None,
-        'hairline_sl_rate': None, 'avg_sl_atr': None, 'avg_slip_ratio': None,
-        'avg_slip_bps': None,
+        'hairline_sl_rate': None,         'avg_sl_atr': None, 'avg_slip_ratio': None,
+        'avg_spread_bps': None, 'avg_slip_bps': None,
         'expectancy': None, 'recent_pnl': None, 'side_conflicts': 0,
         'tips': [], 'recent': [],
     }
@@ -145,8 +146,16 @@ def snapshot(store, *, n=40) -> dict:
     hair_n = sum(1 for r in recent if r.get('hairline_sl'))
     conflict_n = sum(1 for r in recent if r.get('side_conflict'))
     sl_atrs = [r['sl_atr'] for r in recent if r.get('sl_atr') is not None]
-    slips = [r['slip_ratio'] for r in recent if r.get('slip_ratio') is not None]
-    slip_bps_rows = [r['slip_bps'] for r in recent if r.get('slip_bps') is not None]
+    # Panel averages only one formula version — ignore legacy / mixed rows.
+    slips = [r['slip_ratio'] for r in recent
+             if r.get('slip_ratio') is not None
+             and r.get('slip_formula') == 'spread_over_move']
+    spread_bps_rows = [
+        r['spread_bps'] if r.get('spread_bps') is not None else r.get('slip_bps')
+        for r in recent
+        if r.get('spread_bps') is not None or r.get('slip_bps') is not None
+    ]
+    spread_bps_rows = [v for v in spread_bps_rows if v is not None]
     tips = []
     rate = false_n / len(recent) if recent else 0
     if rate >= 0.4:
@@ -172,8 +181,10 @@ def snapshot(store, *, n=40) -> dict:
         'hairline_sl_rate': round(hair_n / len(recent), 3),
         'avg_sl_atr': round(sum(sl_atrs) / len(sl_atrs), 3) if sl_atrs else None,
         'avg_slip_ratio': round(sum(slips) / len(slips), 3) if slips else None,
-        'avg_slip_bps': (round(sum(slip_bps_rows) / len(slip_bps_rows), 3)
-                         if slip_bps_rows else None),
+        'avg_spread_bps': (round(sum(spread_bps_rows) / len(spread_bps_rows), 3)
+                           if spread_bps_rows else None),
+        'avg_slip_bps': (round(sum(spread_bps_rows) / len(spread_bps_rows), 3)
+                         if spread_bps_rows else None),
         'expectancy': round(sum(pnls) / len(pnls), 4) if pnls else None,
         'recent_pnl': round(sum(pnls), 4) if pnls else None,
         'side_conflicts': conflict_n,

@@ -260,6 +260,8 @@ class AccountRuntime:
             'day_book':day_book,
             'forward_live':(snap.get('forward_live')
                             if isinstance(snap.get('forward_live'),dict) else None),
+            'live_api_monitor':(snap.get('live_api_monitor')
+                               if isinstance(snap.get('live_api_monitor'),dict) else None),
             'mtf_momentum':mtf,
             'scores':{
                 'BUY':float(scores.get('BUY') or 0),
@@ -651,6 +653,8 @@ class RuntimeHub:
                     'protection':view.get('protection') or snap.get('adaptive_protection'),
                     'day_book':view.get('day_book') or snap.get('day_book'),
                     'forward_live':view.get('forward_live') or snap.get('forward_live'),
+                    'live_api_monitor':(view.get('live_api_monitor')
+                                       or snap.get('live_api_monitor')),
                     'mtf_momentum':view.get('mtf_momentum') or snap.get('mtf_momentum'),
                     'entry_block_reason':view.get('entry_block_reason') or snap.get('entry_block_reason'),
                     'entry_can_submit_now':bool(view.get('entry_can_submit_now')
@@ -659,7 +663,17 @@ class RuntimeHub:
                     'entry_intent':view.get('entry_intent') or snap.get('entry_intent'),
                     'entry_trigger':view.get('entry_trigger') or snap.get('entry_trigger'),
                     'entry_wait':view.get('entry_wait') or snap.get('entry_wait'),
-                    'model_readiness':snap.get('model_readiness') or view.get('model_readiness'),
+                    'model_readiness':(snap.get('model_readiness')
+                                       or view.get('model_readiness')),
+                    'permission_reason':(
+                        (snap.get('model_readiness') or {}).get('permission_reason')
+                        or (view.get('model_readiness') or {}).get('permission_reason')),
+                    'validation_passed':bool(
+                        (snap.get('model_readiness') or view.get('model_readiness') or {})
+                        .get('validation_passed')),
+                    'cold_start_open':bool(
+                        (snap.get('model_readiness') or view.get('model_readiness') or {})
+                        .get('cold_start_open')),
                     'neural_close_diagnostic_only':True,
                     'neural_close_executable':False,
                     'neural_exit_intent':snap.get('neural_exit_intent'),
@@ -1187,6 +1201,40 @@ class RuntimeHub:
             'configured':True})
         return hard_risk.snapshot(store)
 
+    def live_api_monitor_fleet(self) -> dict:
+        """Independent LIVE API quality board — no neural/shadow reads."""
+        from .live_api_monitor import empty_snapshot
+        rows=[]
+        worst='green'
+        rank={'green':0,'yellow':1,'red':2,'unknown':1}
+        for c in self.platform.list_clients():
+            cid=int(c['id'])
+            rt=self.get(cid)
+            mon=None
+            if rt and rt.engine is not None:
+                mon=getattr(rt.engine,'live_api_monitor',None)
+            if mon is None:
+                snap=empty_snapshot(client_id=cid,reason='Robot nav palaists')
+            else:
+                try:
+                    snap=mon.snapshot()
+                except Exception:
+                    snap=empty_snapshot(client_id=cid,reason='Monitor snapshot failed')
+            snap['username']=c.get('username')
+            snap['display_name']=c.get('display_name')
+            snap['robot_running']=bool(rt and rt.started)
+            rows.append(snap)
+            ov=snap.get('overall') or 'unknown'
+            if rank.get(ov,1)>rank.get(worst,0):
+                worst=ov
+        return {
+            'ok':True,
+            'overall':worst if rows else 'unknown',
+            'n':len(rows),
+            'clients':rows,
+            'independent':True,
+        }
+
     def admin_overview(self) -> dict:
         clients=[self.admin_client_card(c) for c in self.platform.list_clients()]
         running=sum(1 for c in clients if c.get('robot_running'))
@@ -1301,6 +1349,12 @@ class RuntimeHub:
             stream=CapitalQuoteStream()
             engine.quote_stream=stream
             engine.client_id=client_id
+            # Independent LIVE API quality monitor (no neural/shadow coupling).
+            from .live_api_monitor import LiveApiMonitor
+            api_mon=LiveApiMonitor(
+                data_dir/'live_api_monitor.csv',client_id=client_id)
+            engine.live_api_monitor=api_mon
+            stream.monitor=api_mon
             # Same-epic MTF/OHLC peers — market perception shared, brains private.
             engine._peer_engines_fn=lambda cid=client_id: [
                 r.engine for r in self.all_runtimes()
@@ -1332,6 +1386,10 @@ class RuntimeHub:
                     raise
             engine.attach(broker)
             engine.account=accounts
+            try:
+                broker.monitor=api_mon
+            except Exception:
+                pass
             try:
                 await engine.reconcile_outstanding()
                 await engine.sync()

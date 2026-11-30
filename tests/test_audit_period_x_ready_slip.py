@@ -159,10 +159,11 @@ def test_slip_ratio_independent_of_position_size():
             entry=2000.0, exit_level=2010.0, spread=1.0, size=1.0,
             hold_bars=3, scratch_band=0.05)
         assert a['slip_ratio'] == pytest.approx(b['slip_ratio'])
-        assert a['slip_bps'] == pytest.approx(b['slip_bps'])
+        assert a['spread_bps'] == pytest.approx(b['spread_bps'])
         # spread 1 / move 10 → 0.1
         assert a['slip_ratio'] == pytest.approx(0.1)
-        assert a['slip_bps'] == pytest.approx(5.0)  # 1/2000 * 10000
+        assert a['slip_formula'] == 'spread_over_move'
+        assert a['spread_bps'] == pytest.approx(5.0)  # 1/2000 * 10000
         snap = forward_live.snapshot(store)
         assert snap['avg_slip_ratio'] == pytest.approx(0.1)
-        assert snap['avg_slip_bps'] == pytest.approx(5.0)
+        assert snap['avg_spread_bps'] == pytest.approx(5.0)

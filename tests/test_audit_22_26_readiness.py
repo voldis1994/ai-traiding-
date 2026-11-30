@@ -86,7 +86,9 @@ def test_argmax_kept_but_score_edge_is_not_utility_without_readiness():
         # Ready via prep, thin history → prep holdout stands in for utility.
         ok = p.evaluate_neural_entry(
             scores, history=[], readiness={
-                'ready': True, 'eval_samples': 30,
+                'ready': True, 'execution_allowed': True, 'validation_passed': True,
+                'permission_reason': 'chronological_holdout_passed',
+                'eval_samples': 30,
                 'minute_direction_accuracy': 0.4, 'holdout_net_bps_mean': 0.1,
             })
         assert ok['action'] == 'BUY'
@@ -101,7 +103,10 @@ def test_zone_shift_still_not_entry_bans():
     with tempfile.TemporaryDirectory() as d:
         p = AutoEvolution(Store(Path(d) / 'db.sqlite3'), Path(d) / 'pol.py')
         scores = {'BUY': 0.8, 'SELL': 0.1, 'HOLD': 0.1}
-        ready = {'ready': True, 'eval_samples': 40, 'holdout_net_bps_mean': 1.0}
+        ready = {
+            'ready': True, 'execution_allowed': True, 'validation_passed': True,
+            'eval_samples': 40, 'holdout_net_bps_mean': 1.0,
+        }
         # Against trend / SHIFT — still argmax direction when readiness ok.
         out = p.evaluate_neural_entry(
             scores, returns_bps={'5': -2, '15': -3, '60': -4},

@@ -121,12 +121,16 @@ def save_state(store, epic, state):
     clean['data_load_separate_from_train'] = True
     clean['chronological_split'] = True
     clean['future_leak'] = False
-    # Prefer explicit split fields; fall back to legacy ready.
+    # Prefer explicit split fields; fall back to legacy ready records.
     if 'execution_allowed' in clean:
         execution = bool(clean.get('execution_allowed'))
     else:
         execution = bool(clean.get('ready'))
-    validation = bool(clean.get('validation_passed'))
+    if 'validation_passed' in clean:
+        validation = bool(clean.get('validation_passed'))
+    else:
+        # Legacy ready without cold-start ⇒ validation assumed passed.
+        validation = bool(execution) and not bool(clean.get('cold_start_open'))
     perm = (clean.get('permission_reason') or clean.get('reason')
             or 'Prep/eval not started')
     _apply_permission(
@@ -446,11 +450,11 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
     train_len = len(train)
     correct = 0; total = 0; nets = []
     post_train_snap = brain._core_snapshot()
-    post_train_last_tr = getattr(brain.core, 'last_transition', None)
     weight_r = float(np.sum(np.abs(brain.core.R)))
     weight_p = float(np.sum(np.abs(brain.core.P)))
     weights_unchanged = True
     holdout_used_period_x = 0
+    holdout_error = None
 
     try:
         for j in range(len(holdout) - 1):
@@ -486,16 +490,23 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
             abs(float(np.sum(np.abs(brain.core.R))) - weight_r) < 1e-9
             and abs(float(np.sum(np.abs(brain.core.P))) - weight_p) < 1e-9
         )
+    except Exception as exc:
+        # Keep going after restore — error must not leave LIVE core mutated.
+        holdout_error = type(exc).__name__
+        weights_unchanged = (
+            abs(float(np.sum(np.abs(brain.core.R))) - weight_r) < 1e-9
+            and abs(float(np.sum(np.abs(brain.core.P))) - weight_p) < 1e-9
+        )
     finally:
-        # Explicit handover: discard holdout recurrent drift; keep post-train.
+        # Explicit handover even on error: restore h/c/mu/nu/steps/last_z/transition.
         brain._apply_core_snapshot(post_train_snap)
-        brain.core.last_transition = post_train_last_tr
 
     minute_acc = (correct / total) if total else None
     mean_net = (sum(nets) / len(nets)) if nets else None
     # Ready when holdout has enough samples and minute-direction clears floor.
     passed = (
-        total >= hold_min
+        holdout_error is None
+        and total >= hold_min
         and minute_acc is not None
         and minute_acc >= acc_floor
         and (mean_net is None or mean_net >= 0. or len(nets) < 8)
@@ -523,6 +534,7 @@ def run_prep_eval(store, brain, candles, *, tick_size=0.01, spread_fallback=0.0)
         'holdout_weights_unchanged': bool(weights_unchanged),
         'holdout_state_restored': True,
         'holdout_period_x_steps': holdout_used_period_x,
+        'holdout_error': holdout_error,
     })
     _apply_permission(
         state,

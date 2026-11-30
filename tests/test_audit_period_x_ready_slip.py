@@ -167,3 +167,28 @@ def test_slip_ratio_independent_of_position_size():
         snap = forward_live.snapshot(store)
         assert snap['avg_slip_ratio'] == pytest.approx(0.1)
         assert snap['avg_spread_bps'] == pytest.approx(5.0)
+
+def test_utility_source_follows_permission_reason_not_validation_flag():
+    """prep_eval_holdout only for chronological_holdout_passed."""
+    from app.autonomy import AutoEvolution
+    from app.engine import Store
+    with tempfile.TemporaryDirectory() as d:
+        p = AutoEvolution(Store(Path(d) / 'db.sqlite3'), Path(d) / 'pol.py')
+        scores = {'BUY': 0.48, 'SELL': 0.30, 'HOLD': 0.22}
+        for reason in ('operator_override', 'online_warm_path_validation',
+                       'cold_start_after_manual_close'):
+            out = p.evaluate_neural_entry(scores, history=[], readiness={
+                'ready': True, 'execution_allowed': True,
+                'validation_passed': reason != 'cold_start_after_manual_close',
+                'permission_reason': reason,
+                'cold_start_open': reason.startswith('cold'),
+            })
+            assert out['economic_utility']['source'] == 'execution_permission'
+        ok = p.evaluate_neural_entry(scores, history=[], readiness={
+            'ready': True, 'execution_allowed': True, 'validation_passed': True,
+            'permission_reason': 'chronological_holdout_passed',
+            'eval_samples': 30, 'minute_direction_accuracy': 0.4,
+            'holdout_net_bps_mean': 0.1,
+        })
+        assert ok['economic_utility']['source'] == 'prep_eval_holdout'
+
